@@ -57,11 +57,12 @@ public:
                   const SampleMetadata* punchMetadata,
                   float sustainAmount,
                   float sustainMakeupGain,
+                  double transientFadeSeconds,
                   double pitchScaleMultiplier,
                   SustainTailShaper& sustainShaper,
                   NoteStartDeclicker& declicker,
                   NoiseTriggerTracker& noiseTrigger,
-                  float* noiseHits);
+                  NoiseHit* noiseHits);
 
 private:
     static double makeRubberBandRatio(double musicalTimeRatio,

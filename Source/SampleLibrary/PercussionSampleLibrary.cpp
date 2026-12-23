@@ -11,6 +11,8 @@
 
 namespace
 {
+    constexpr int firstSampleMidiNote = 48;
+
     struct ParsedSampleResource
     {
         juce::String resourceName;
@@ -107,7 +109,12 @@ namespace
 
         return sampleResources;
     }
-
+    int getAccentMidiNote(int rootNote) noexcept
+    {
+        // Directional roots are at least two notes apart. Map each pair's
+        // position to a unique accent note below the regular sample map.
+        return firstSampleMidiNote - 1 - (rootNote - firstSampleMidiNote) / 2;
+    }
 }
 
 namespace PercussionSampleLibrary
@@ -121,7 +128,7 @@ namespace PercussionSampleLibrary
         for (const auto& resource : resources)
         {
             const int mapped = getMappedNoteIndex(resource.parsed, maxPitchIndexByNoteIndex, directionalGroups);
-            const int note = 48 + mapped - 1;
+            const int note = firstSampleMidiNote + mapped - 1;
             const bool directional = directionalGroups.at({ resource.parsed.noteIndex, resource.parsed.pitchIndex });
             if (note >= 0 && note + (directional ? 1 : 0) < 128)
             {
@@ -129,6 +136,7 @@ namespace PercussionSampleLibrary
                     resource.parsed.noteIndex, resource.parsed.pitchIndex, mapped, note }).first->second;
                 group.hasDirectionalSamples = directional;
                 group.downMidiNote = directional ? note + 1 : -1;
+                group.accentMidiNote = directional ? getAccentMidiNote(note) : -1;
             }
         }
         std::vector<SampleGroupInfo> result;
@@ -181,7 +189,7 @@ namespace PercussionSampleLibrary
             }
 
             const int mappedNoteIndex = getMappedNoteIndex(parsed, maxPitchIndexByNoteIndex, directionalGroups);
-            const int midiNote = 48 + mappedNoteIndex - 1;
+            const int midiNote = firstSampleMidiNote + mappedNoteIndex - 1;
             const bool directional = directionalGroups.at({ parsed.noteIndex, parsed.pitchIndex });
             if (midiNote < 0 || midiNote + (directional ? 1 : 0) > 127)
             {
@@ -207,8 +215,7 @@ namespace PercussionSampleLibrary
             auto& group = sampleGroupsByMappedNoteIndex.emplace(mappedNoteIndex, sampleGroup).first->second;
             group.hasDirectionalSamples = directional;
             group.downMidiNote = directional ? midiNote + 1 : -1;
-            if (directional)
-                sampler.registerDirectionalNotePair(midiNote);
+            group.accentMidiNote = directional ? getAccentMidiNote(midiNote) : -1;
 
             auto* sound = new PercussionSound(
                 sampleResource.cleanName,
@@ -231,6 +238,9 @@ namespace PercussionSampleLibrary
             DBG("  Added PercussionSound for " << sampleResource.cleanName);
         }
 
+        for (const auto& entry : sampleGroupsByMappedNoteIndex)
+            if (entry.second.hasDirectionalSamples)
+                sampler.registerDirectionalNotePair(entry.second.midiNote, entry.second.accentMidiNote);
         sampler.finalizeLayerMappings();
 
         if (loadedSampleGroups != nullptr)

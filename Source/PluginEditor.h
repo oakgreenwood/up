@@ -112,7 +112,7 @@ private:
 //==============================================================================
 class AudioPluginAudioProcessorEditor final : public juce::AudioProcessorEditor,
                                               public juce::FileDragAndDropTarget,
-                                              private juce::Timer,
+                                              private juce::MultiTimer,
                                               private juce::AudioProcessorParameter::Listener
 {
 public:
@@ -134,6 +134,7 @@ public:
     // juce::Slider sampleRateSlider;
     ImageKnobSlider rzhavSlider;
     ImageKnobSlider sustainSlider;
+    ImageKnobSlider transientFadeSlider;
     ImageKnobSlider ottSlider;
     juce::ComboBox noiseSourceSelector;
     juce::StringArray displayedNoiseNames;
@@ -196,6 +197,7 @@ public:
     juce::TextButton sampleLoopModeButton { "PRESERVE PITCH" };
     juce::Label rzhavLabel;
     juce::Label sustainLabel;
+    juce::Label transientFadeLabel;
     juce::Label ottLabel;
     juce::Label sampleGainLabel;
     juce::Label samplePunchLabel;
@@ -217,6 +219,7 @@ public:
     // std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bitDepthAttachment;
     // std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sampleRateAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sustainAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transientFadeAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> ottAttachment;
     std::unique_ptr<juce::ParameterAttachment> noiseSourceAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noiseGainAttachment;
@@ -267,15 +270,19 @@ private:
     void checkShakeMidiInput();
     void showShakeMidiInputWarning();
     void handleShakeMouseMove(const juce::MouseEvent&);
+    bool isOverLooseControl(juce::Point<float> position) const noexcept;
     void handleTouchpadHit(int velocity, std::optional<juce::Point<float>> touch, double pressedMs);
-    bool triggerLiveHit(int velocity, bool alternate);
+    bool triggerLiveHit(int velocity, size_t noteIndex);
     void startRecordedMidiDrag();
     void insertRecordedMidi();
     void openNoiseFileChooser();
     void parameterValueChanged(int parameterIndex, float newValue) override;
     void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override;
     float getParameterDefaultValue(const juce::String& parameterId) const;
-    void timerCallback() override;
+    void timerCallback(int timerId) override;
+    void scheduleShakeFallback(double nowMs);
+    bool hasPreviousShakeDownStarted() const noexcept;
+    bool acceptShakeHit(const ShakeGesture::Hit&);
 
     // This reference is provided as a quick way for your editor to
     // access the processor object that created it.
@@ -299,6 +306,10 @@ private:
         }
     } shakeButton;
     juce::TextButton trackMidiButton { "TRACK MIDI" };
+    ImageKnobSlider shakeLooseSlider;
+    juce::Label shakeLooseLabel;
+    NumericValueInput shakeLooseValueInput { shakeLooseSlider, "Loose",
+                                              NumericValueInput::Validation::signedDecimal, "%" };
     juce::TextButton inputControlButton { "AUDIO TRIGGER" };
     juce::TextButton inputRoutingButton { "Input routing" };
     PluginUI::OnboardingModal onboardingModal;
@@ -371,13 +382,14 @@ private:
             if (owner.livePlayGroup < 0 || owner.livePlaySurface == nullptr)
                 return;
             const auto position = event.getEventRelativeTo(&owner).position;
-            if (!owner.livePlaySurface->getBounds().toFloat().contains(position))
-                owner.setLivePlayGroup(-1);
-            else if (event.mods.isLeftButtonDown()
-                     && !owner.trackMidiButton.getBounds().toFloat().contains(position)
-                     && !owner.isInputControlOpen()
-                     && (!owner.inputControlButton.isVisible()
-                         || !owner.inputControlButton.getBounds().toFloat().contains(position)))
+            if (owner.isOverLooseControl(position))
+                return;
+            if (owner.livePlaySurface->getBounds().toFloat().contains(position)
+                && event.mods.isLeftButtonDown()
+                && !owner.trackMidiButton.getBounds().toFloat().contains(position)
+                && !owner.isInputControlOpen()
+                && (!owner.inputControlButton.isVisible()
+                    || !owner.inputControlButton.getBounds().toFloat().contains(position)))
             {
                 if (owner.isTouchpadPlayOpen())
                 {
@@ -386,7 +398,6 @@ private:
                 }
                 owner.shakeButton.setToggleState(!owner.shakeButton.getToggleState(),
                                                  juce::dontSendNotification);
-                owner.shakeGesture.reset();
                 owner.updateShakeMode();
             }
         }
@@ -403,9 +414,11 @@ private:
     } shakeMouseListener { *this };
     ShakeGesture shakeGesture;
     uint32_t observedShakeResetGeneration = 0;
+    uint32_t downPlaybackGenerationBeforeSend = 0;
     int liveMidiGroup = -1;
     int liveMidiInput = -1;
-    std::array<int, 2> liveMidiNotes { -1, -1 };
+    std::array<int, 3> liveMidiNotes { -1, -1, -1 };
+    bool shakeSessionActive = false;
     bool virtualMidiWasReady = false;
     bool liveMidiListening = false;
     bool liveMidiUsesInputControl = false;

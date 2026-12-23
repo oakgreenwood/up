@@ -28,6 +28,7 @@ public:
 
     // Connects the voice to the "sustainShorten" parameter (0..1)
     void setSustainParam(std::atomic<float>* p);
+    void setTransientFadeParam(const std::atomic<float>* p) noexcept { transientFadeParam = p; }
 
     // Only play PercussionSound instances
     bool canPlaySound(juce::SynthesiserSound* sound) override;
@@ -37,8 +38,10 @@ public:
                    int currentPitchWheelPosition) override;
 
     void stopNote(float velocity, bool allowTailOff) override;
+    // JUCE can hard-stop the old note before startNote consumes this flag.
+    void setNextNoteAccent() noexcept { nextNoteAccent = true; }
     bool isPlayingDirectionalSample(int midiNote, SampleDirection direction) const noexcept;
-    void fadeOutForOppositeSample() noexcept;
+    void fadeOutForOppositeSample(double incomingTransientMs, double tailFraction, double samplesPerMs) noexcept;
 
     void pitchWheelMoved(int newPitchWheelValue) override;
     void controllerMoved(int controllerNumber, int newControllerValue) override;
@@ -54,7 +57,14 @@ public:
     void setFormantLatency(const std::atomic<int>* latency) noexcept { formantLatency = latency; }
     void setWarpCachePrewarmer(WarpCachePrewarmer* cache) noexcept { warpCachePrewarmer = cache; }
     void setPlayheadSequenceCounter(std::atomic<uint64_t>* counter) noexcept { playheadSequenceCounter = counter; }
-    uint64_t getPlayheadSnapshot() const noexcept { return playheadSnapshot.load(std::memory_order_relaxed); }
+    struct PlayheadSnapshot
+    {
+        uint64_t sequence;
+        int midiNote;
+        SampleDirection direction;
+        float progress;
+    };
+    PlayheadSnapshot getPlayheadSnapshot() const noexcept;
 
     void setSampleSpectrum(SampleSpectrum* spectrum) noexcept { sampleSpectrum = spectrum; }
     void setNoiseSidechain(NoiseSidechain* detector) noexcept { noiseSidechain = detector; }
@@ -63,7 +73,7 @@ private:
     void updateEqualiser(bool immediate = false) noexcept;
     void renderSourceBlock(juce::AudioBuffer<float>&, int startSample, int numSamples);
     void finishSourcePlayback() noexcept;
-    void beginPlayback(float velocity);
+    void beginPlayback(float velocity, bool accented);
     void clearActivePlayback();
     void publishPlayhead() noexcept;
     void resetWarpFlags();
@@ -135,7 +145,7 @@ private:
     NoiseSidechain* noiseSidechain = nullptr;
     NoiseTriggerTracker noiseTrigger;
     NoiseTriggerDelay noiseTriggerDelay;
-    std::array<float, FormantShifter::hopSize> noiseHits {};
+    std::array<NoiseHit, FormantShifter::hopSize> noiseHits {};
     int formantDrainSamples = FormantShifter::tailSamples
                               + PsolaFormantShifter::tailForSampleRate(44100.0);
     juce::AudioBuffer<float> voiceScratch { 2, FormantShifter::hopSize };
@@ -143,17 +153,18 @@ private:
     bool equaliserTailReserved = false;
     int effectTailRemaining = 0;
     int chokeLatencySamples = 0;
-    std::array<int, 2> chokeFadeSamples { 1, 1 }; // Outgoing up, outgoing down.
-    std::array<float, 2> chokeFadeScales { 1.0f, 1.0f };
     int chokeDelayRemaining = 0;
     int chokeFadeRemaining = 0;
     float chokeFadeScale = 1.0f;
+    int directionalAttackRemaining = 0;
+    float directionalAttackScale = 0.0f;
 
     // Key-release envelope, separate from the source-time edge fades.
     juce::ADSR adsr;
 
     // Pointer to APVTS parameter for sustain shortening
     std::atomic<float>* sustainAmountParam = nullptr;
+    const std::atomic<float>* transientFadeParam = nullptr;
     float velocityGain = 1.0f;
     juce::SmoothedValue<float> sampleGain { 1.0f };
     juce::SmoothedValue<float> sampleMonoAmount { 0.0f };
@@ -172,6 +183,8 @@ private:
     uint64_t playheadSequence = 0;
     double notePitchRatio = 1.0;
     bool noteTapeMode = false;
+    bool nextNoteAccent = false;
+    double noteMinimumStartSeconds = 0.0;
     float noteTrimStart = 0.0f;
     float noteTrimEndSeconds = 0.0f;
     float nextLoopTrimStart = 0.0f;

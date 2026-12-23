@@ -8,16 +8,17 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 //==============================================================================
 namespace
 {
-    constexpr int percussionVoiceCount = 8;
     constexpr double percussionOriginalBpm = 153.0;
 
     const juce::Identifier selectedSampleGroupIndexProperty { "selectedSampleGroupIndex" };
     const juce::Identifier selectedSampleGroupNoteIndexProperty { "selectedSampleGroupNoteIndex" };
     const juce::Identifier selectedSampleGroupPitchIndexProperty { "selectedSampleGroupPitchIndex" };
+    const juce::Identifier looseTailPercentProperty { "looseTailPercent" };
     const juce::Identifier noiseSourceNameProperty { "noiseSourceName" };
     const juce::Identifier noiseImportedIndexProperty { "noiseImportedIndex" };
     const juce::Identifier noiseUsesImportedProperty { "noiseUsesImportedSource" };
@@ -62,6 +63,7 @@ AudioPluginAudioProcessor::AudioPluginAudioProcessor()
     noiseStartParam = parameters.getRawParameterValue(PluginParameters::noiseStartId);
     noiseEndParam = parameters.getRawParameterValue(PluginParameters::noiseEndId);
     sustainShortenParam = parameters.getRawParameterValue(PluginParameters::sustainShortenId);
+    transientFadeParam = parameters.getRawParameterValue(PluginParameters::transientFadeMsId);
 
     sampler.clearVoices();
     addPercussionVoices();
@@ -71,8 +73,8 @@ AudioPluginAudioProcessor::AudioPluginAudioProcessor()
     for (const auto& group : sampleGroups)
     {
         midiNoteActivity.enableSampleNote(group.midiNote);
-        if (group.downMidiNote >= 0)
-            midiNoteActivity.enableSampleNote(group.downMidiNote);
+        midiNoteActivity.enableSampleNote(group.downMidiNote);
+        midiNoteActivity.enableSampleNote(group.accentMidiNote);
     }
     clampSelectedSampleGroupIndex();
     rebuildSampleSpecificCache();
@@ -87,16 +89,18 @@ AudioPluginAudioProcessor::AudioPluginAudioProcessor()
 
 void AudioPluginAudioProcessor::addPercussionVoices()
 {
-    for (int i = 0; i < percussionVoiceCount; ++i)
+    for (auto*& voice : playheadVoices)
     {
         auto* v = new PercussionVoice();
         v->setSustainParam(sustainShortenParam);
+        v->setTransientFadeParam(transientFadeParam);
         v->setWarpEnabledParam(&warpEnabledAtomic);
         v->setHostBpmParam(hostTempo.getBpmAtomic());
         v->setHostBpmMovingParam(hostTempo.getMovingAtomic());
         v->setSampleSpecificCache(&sampleSpecificCache);
         v->setPlayheadSequenceCounter(&samplePlayheadSequenceCounter);
         sampler.addVoice(v);
+        voice = v;
     }
 }
 
@@ -107,6 +111,7 @@ void AudioPluginAudioProcessor::updateVoiceSharedState()
         if (auto* v = dynamic_cast<PercussionVoice*>(sampler.getVoice(i)))
         {
             v->setSustainParam(sustainShortenParam);
+            v->setTransientFadeParam(transientFadeParam);
             v->setWarpEnabledParam(&warpEnabledAtomic);
             v->setHostBpmParam(hostTempo.getBpmAtomic());
             v->setHostBpmMovingParam(hostTempo.getMovingAtomic());
@@ -129,6 +134,12 @@ bool AudioPluginAudioProcessor::isSampleGroupDirectional(int groupIndex) const n
 {
     return groupIndex >= 0 && groupIndex < static_cast<int>(sampleGroups.size())
         && sampleGroups[static_cast<size_t>(groupIndex)].hasDirectionalSamples;
+}
+
+void AudioPluginAudioProcessor::setLoosePercent(int amount)
+{
+    if (sampler.setLoosePercent(amount))
+        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
 }
 
 void AudioPluginAudioProcessor::setVirtualMidiInput(int input)
@@ -157,7 +168,8 @@ AudioPluginAudioProcessor::InputControlMidiTarget AudioPluginAudioProcessor::get
     return { target, inputControlResetGeneration.load(std::memory_order_relaxed), static_cast<int>(target & 0xff) - 1 };
 }
 
-const PercussionSound* AudioPluginAudioProcessor::getRepresentativeSampleSound(int groupIndex) const noexcept
+const PercussionSound* AudioPluginAudioProcessor::getRepresentativeSampleSound(
+    int groupIndex, SampleDirection direction) const noexcept
 {
     if (groupIndex < 0 || groupIndex >= static_cast<int>(sampleGroups.size()))
         return nullptr;
@@ -167,7 +179,8 @@ const PercussionSound* AudioPluginAudioProcessor::getRepresentativeSampleSound(i
     int closestVelocity = 128;
     for (int i = 0; i < sampler.getNumSounds(); ++i)
         if (const auto* sound = dynamic_cast<const PercussionSound*>(sampler.getSound(i).get()))
-            if (sound->getMidiRootNote() == note)
+            if (sound->getMidiRootNote() == note
+                && (direction == SampleDirection::none || sound->getDirection() == direction))
             {
                 // MIDI velocity 64 selects the central layer (the upper of
                 // two middle layers). Prefer its first numbered variation.
@@ -197,29 +210,27 @@ const SampleMetadata* AudioPluginAudioProcessor::getSampleMetadata(int groupInde
     return sound != nullptr ? sound->metadata.get() : nullptr;
 }
 
-float AudioPluginAudioProcessor::getSamplePlayheadProgress(int groupIndex) const noexcept
+float AudioPluginAudioProcessor::getSamplePlayheadProgress(
+    int groupIndex, std::optional<SampleDirection> direction) const noexcept
 {
     if (samplePlaybackBypassed.load(std::memory_order_relaxed)
         || groupIndex < 0 || groupIndex >= static_cast<int>(sampleGroups.size()))
         return -1.0f;
 
-    const auto selectedNote = static_cast<uint64_t>(sampleGroups[(size_t) groupIndex].midiNote + 1);
+    const int selectedNote = sampleGroups[(size_t) groupIndex].midiNote;
     uint64_t latestSequence = 0;
-    uint64_t latestPosition = 0;
-    for (int i = 0; i < sampler.getNumVoices(); ++i)
-        if (const auto* voice = dynamic_cast<const PercussionVoice*>(sampler.getVoice(i)))
+    float latestProgress = -1.0f;
+    for (const auto* voice : playheadVoices)
+    {
+        const auto snapshot = voice->getPlayheadSnapshot();
+        if (snapshot.midiNote == selectedNote && (!direction || snapshot.direction == *direction)
+            && snapshot.sequence >= latestSequence && snapshot.sequence != 0)
         {
-            const uint64_t snapshot = voice->getPlayheadSnapshot();
-            if (((snapshot >> 16) & 0xffULL) != selectedNote)
-                continue;
-            const uint64_t sequence = snapshot >> 24;
-            if (sequence >= latestSequence)
-            {
-                latestSequence = sequence;
-                latestPosition = snapshot & 0xffffULL;
-            }
+            latestSequence = snapshot.sequence;
+            latestProgress = snapshot.progress;
         }
-    return latestSequence != 0 ? static_cast<float>(latestPosition / 65535.0) : -1.0f;
+    }
+    return latestProgress;
 }
 
 bool AudioPluginAudioProcessor::isSampleGroupWarpEnabled(int groupIndex) const noexcept
@@ -495,6 +506,7 @@ void AudioPluginAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     sampler.setCurrentPlaybackSampleRate(sampleRate);
     sampler.resetPlaybackSequence();
     shakeMidi.prepare(sampleRate);
+    padAudition.prepare(sampleRate);
     inputTrigger.prepare(sampleRate);
 #if JUCE_DEBUG
     inputControlTraceFrame = 0;
@@ -520,6 +532,7 @@ void AudioPluginAudioProcessor::releaseResources()
     hostRecording.store(false, std::memory_order_relaxed);
     shakeMidiTake.finish();
     shakeMidi.resetForPlayback();
+    padAudition.resetForPlayback();
     inputTrigger.reset();
     inputControlResetGeneration.fetch_add(1, std::memory_order_relaxed);
     samplePlaybackBypassed.store(true, std::memory_order_relaxed);
@@ -642,6 +655,7 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
 #endif
     shakeMidi.beginBlock(buffer.getNumSamples(), !inputControl && !isShakeUsingVirtualMidi(),
                          nowSec * 1000.0, detectInput && (inputTarget & inputControlTrackMidiBit) == 0);
+    padAudition.beginBlock(buffer.getNumSamples(), true, nowSec * 1000.0);
     // Input and output may alias. Scan input before clearing the output bus.
     collectInputTriggers(processBuffer, inputChannels, detectInput ? inputTarget : 0, nowSec * 1000.0);
     buffer.clear();
@@ -679,6 +693,7 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     auto midi = midiMessages.cbegin();
     const auto midiEnd = midiMessages.cend();
     int shakeEvent = 0;
+    int auditionEvent = 0;
     int lastMidiRenderPosition = 0;
     bool firstMidiInterval = true;
     const auto incomingPosition = [&]() noexcept
@@ -689,20 +704,37 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
         return position - lastMidiRenderPosition < (firstMidiInterval ? 1 : 32)
             ? lastMidiRenderPosition : position;
     };
-    const auto hasMidi = [&]() noexcept { return midi != midiEnd || shakeEvent < shakeMidi.size(); };
+    const auto hasMidi = [&]() noexcept
+    {
+        return midi != midiEnd || shakeEvent < shakeMidi.size() || auditionEvent < padAudition.size();
+    };
+    const auto nextGeneratedEvent = [&]() noexcept -> std::pair<const ShakeMidiState::Event*, bool>
+    {
+        const auto* shake = shakeEvent < shakeMidi.size() ? &shakeMidi.get(shakeEvent) : nullptr;
+        const auto* audition = auditionEvent < padAudition.size() ? &padAudition.get(auditionEvent) : nullptr;
+        if (audition != nullptr && (shake == nullptr || audition->position < shake->position))
+            return { audition, true };
+        return { shake, false };
+    };
     const auto eventPosition = [&]() noexcept
     {
         const int incoming = midi != midiEnd ? incomingPosition() : buffer.getNumSamples();
-        const int generated = shakeEvent < shakeMidi.size()
-            ? shakeMidi.get(shakeEvent).position : buffer.getNumSamples();
-        return juce::jmin(incoming, generated);
+        const auto* generated = nextGeneratedEvent().first;
+        return generated != nullptr ? juce::jmin(incoming, generated->position) : incoming;
     };
     const auto dispatch = [&]
     {
-        if (shakeEvent < shakeMidi.size()
-            && (midi == midiEnd || shakeMidi.get(shakeEvent).position <= incomingPosition()))
+        const auto [generated, isAudition] = nextGeneratedEvent();
+        if (generated != nullptr && (midi == midiEnd || generated->position <= incomingPosition()))
         {
-            const auto& event = shakeMidi.get(shakeEvent++);
+            if (isAudition)
+            {
+                ++auditionEvent;
+                sampler.dispatchMidi(generated->message);
+                return;
+            }
+            ++shakeEvent;
+            const auto& event = *generated;
             if (event.resetSequence)
                 sampler.resetPlaybackSequence();
             const auto& message = event.message;
@@ -798,10 +830,15 @@ void AudioPluginAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& p
     {
         shakeMidiTake.finish();
         shakeMidi.resetForPlayback();
+        padAudition.resetForPlayback();
         inputTrigger.reset();
         inputControlResetGeneration.fetch_add(1, std::memory_order_relaxed);
     }
-    shakeMidi.beginBlock(processBuffer.getNumSamples(), false, juce::Time::getMillisecondCounterHiRes());
+    const auto nowMs = juce::Time::getMillisecondCounterHiRes();
+    shakeMidi.beginBlock(processBuffer.getNumSamples(), false, nowMs);
+    padAudition.beginBlock(processBuffer.getNumSamples(), false, nowMs);
+    for (int i = 0; i < padAudition.size(); ++i)
+        sampler.dispatchMidi(padAudition.get(i).message);
     for (int i = 0; i < shakeMidi.size(); ++i)
     {
         midiNoteActivity.handleMidiMessage(shakeMidi.get(i).message);
@@ -879,6 +916,7 @@ void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     storeSampleSpecificCache();
     auto state = parameters.copyState();
     state.setProperty("virtualMidiInput", getVirtualMidiInput(), nullptr);
+    state.setProperty(looseTailPercentProperty, getLoosePercent(), nullptr);
     const auto noiseNames = BackgroundNoisePlayer::getSourceNames();
     const auto noiseState = state.getChildWithProperty("id", PluginParameters::noiseSourceId);
     const int sourceIndex = juce::jlimit(0, noiseNames.size() - 1,
@@ -936,6 +974,13 @@ void AudioPluginAudioProcessor::setStateInformation(const void* data, int sizeIn
                 ottState.setProperty("value", PluginParameters::ottAmountDefault, nullptr);
                 restoredState.appendChild(ottState, nullptr);
             }
+            if (!restoredState.getChildWithProperty("id", PluginParameters::transientFadeMsId).isValid())
+            {
+                juce::ValueTree fadeState("PARAM");
+                fadeState.setProperty("id", PluginParameters::transientFadeMsId, nullptr);
+                fadeState.setProperty("value", PluginParameters::transientFadeMsDefault, nullptr);
+                restoredState.appendChild(fadeState, nullptr);
+            }
             // Old projects must load silent even into a previously used instance.
             const std::pair<const char*, float> noiseDefaults[] {
                 { PluginParameters::noiseSourceId, 0.0f },
@@ -991,10 +1036,38 @@ void AudioPluginAudioProcessor::setStateInformation(const void* data, int sizeIn
             backgroundNoise.restoreImportedState(restoredState);
             // The noise loader owns this large payload, not APVTS's live tree.
             restoredState.removeChild(restoredState.getChildWithName("ImportedNoise"), nullptr);
+            restoredState.removeProperty("shakeAccentThreshold", nullptr);
+            restoredState.removeProperty("shakeAccentThresholdPercent", nullptr);
+            restoredState.removeProperty("shakeAccentThresholdPoints", nullptr);
+            restoredState.removeProperty("shakeFirstHitTravelPx", nullptr);
+            restoredState.removeProperty("shakeFallbackMs", nullptr);
+            restoredState.removeProperty("shakeFallbackEnabled", nullptr);
+            restoredState.removeProperty("shakeVelocityLinkEnabled", nullptr);
+            restoredState.removeProperty("shakeAccentIntervalMs", nullptr);
+            restoredState.removeProperty("shakeAccentsEnabled", nullptr);
+            restoredState.removeProperty("shakeSpeedWindowMs", nullptr);
+            restoredState.removeProperty("shakeVelocityRange", nullptr);
+            restoredState.removeProperty("shakeWindowSensitivityPercent", nullptr);
+            restoredState.removeProperty("shakeSensitivityPercent", nullptr);
+            restoredState.removeProperty("shakePathLengthPercent", nullptr);
+            restoredState.removeProperty("shakeDelayMs", nullptr);
+            restoredState.removeProperty("shakeTimeMode", nullptr);
+            restoredState.removeProperty("shakeStrokeTimeMs", nullptr);
+            restoredState.removeProperty("shakeVelocityWindowMs", nullptr);
+            restoredState.removeProperty("upFadeMs", nullptr);
+            restoredState.removeProperty("downFadeMs", nullptr);
+            if (!restoredState.hasProperty(looseTailPercentProperty) && restoredState.hasProperty("loosePercent"))
+            {
+                const int oldPercent = juce::jlimit(100, 230, static_cast<int>(restoredState.getProperty("loosePercent")));
+                restoredState.setProperty(looseTailPercentProperty, juce::roundToInt((oldPercent - 100) * 100.0 / 130.0), nullptr);
+            }
+            restoredState.removeProperty("loosePercent", nullptr);
             parameters.replaceState(restoredState);
             // Older numbered virtual routes all map to the single input.
             virtualMidiInput.store(juce::jlimit(0, 1,
                 static_cast<int>(restoredState.getProperty("virtualMidiInput", 0))), std::memory_order_relaxed);
+            sampler.setLoosePercent(static_cast<int>(
+                restoredState.getProperty(looseTailPercentProperty, PercussionSynthesiser::defaultLoosePercent)));
 
             int restoredSelectedIndex = findSampleGroupIndexForKey(
                 sampleGroups,

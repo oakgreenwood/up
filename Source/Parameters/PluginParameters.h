@@ -16,6 +16,9 @@ namespace PluginParameters
 
     inline constexpr const char* rzhavchinaId = "rzhavchina";
     inline constexpr const char* sustainShortenId = "sustainShorten";
+    inline constexpr const char* transientFadeMsId = "transientFadeMs";
+    inline constexpr float transientFadeMsDefault = 0.0f;
+    inline constexpr float transientFadeMsMaximum = 100.0f;
     inline constexpr const char* warpEnabledId = "warpEnabled";
     inline constexpr const char* ottAmountId = "ottAmount";
     inline constexpr float ottAmountDefault = 0.0f;

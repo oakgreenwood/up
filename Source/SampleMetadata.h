@@ -27,7 +27,7 @@ struct SampleMetadata
 };
 
 // Given a BinaryData WAV resource name and its original source filename,
-// find and load metadata for the exact sample file stem
-// (e.g. "1_v1_n1.wav" -> "1_v1_n1.transients.json").
+// load metadata for the exact WAV stem, or use shared group metadata for
+// the sample's direction (e.g. "26_v1_n1_u.wav" -> "26_u.transients.json").
 std::unique_ptr<SampleMetadata> loadMetadataForResource(const juce::String& wavResourceName,
                                                         const juce::String& wavOriginalFilename);

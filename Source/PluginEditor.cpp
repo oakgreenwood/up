@@ -11,6 +11,7 @@
 #endif
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -23,6 +24,8 @@ constexpr int uploadNoiseItemId = -1; // UI action, outside the positive source 
 constexpr float touchpadCentreProportion = 0.45f;
 constexpr float touchpadCentreInset = (1.0f - touchpadCentreProportion) * 0.5f;
 constexpr double touchpadHitIntervalMs = 30.0;
+constexpr int editorRefreshTimerId = 1;
+constexpr int shakeFallbackTimerId = 2;
 
 #if JUCE_DEBUG
 void logInputControl(const juce::String& line)
@@ -685,6 +688,18 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     addAndMakeVisible(sustainLabel);
     configureKnobLabel(sustainLabel, "Pomyatost");
 
+    addAndMakeVisible(transientFadeSlider);
+    transientFadeSlider.setComponentID(PluginUI::transientFadeSliderId);
+    transientFadeSlider.setSliderStyle(juce::Slider::RotaryVerticalDrag);
+    transientFadeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    transientFadeSlider.setLookAndFeel(customLNF.get());
+    transientFadeSlider.setDoubleClickReturnValue(true, PluginParameters::transientFadeMsDefault);
+    transientFadeSlider.setMouseDragSensitivity(150);
+    bindSliderToParameter(transientFadeSlider, PluginParameters::transientFadeMsId, transientFadeAttachment);
+
+    addAndMakeVisible(transientFadeLabel);
+    configureKnobLabel(transientFadeLabel, "Transient Fade");
+
     addAndMakeVisible(ottSlider);
     ottSlider.setComponentID(PluginUI::ottSliderId);
     ottSlider.setSliderStyle(juce::Slider::RotaryVerticalDrag);
@@ -828,6 +843,34 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
             shakeButton.setToggleState(true, juce::dontSendNotification);
         updateShakeMode();
     };
+    addChildComponent(shakeLooseSlider);
+    shakeLooseSlider.setName(shakeLooseValueInput.getName());
+    shakeLooseSlider.setComponentID(PluginUI::shakeLooseSliderId);
+    shakeLooseSlider.setTooltip("At 100%, fade to the end of the outgoing sample");
+    shakeLooseSlider.setSliderStyle(juce::Slider::RotaryVerticalDrag);
+    shakeLooseSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    shakeLooseSlider.setLookAndFeel(customLNF.get());
+    shakeLooseSlider.setMouseDragSensitivity(150);
+    shakeLooseSlider.valueFromTextFunction = [this] (const juce::String& text)
+    {
+        double value = 0.0;
+        return parseSignedDecimalInput(text, shakeLooseSlider.getTextValueSuffix(), value)
+            ? value : shakeLooseSlider.getValue();
+    };
+    addChildComponent(shakeLooseLabel);
+    configureKnobLabel(shakeLooseLabel, "Loose");
+    addChildComponent(shakeLooseValueInput);
+    shakeLooseSlider.setRange(PercussionSynthesiser::minimumLoosePercent, PercussionSynthesiser::maximumLoosePercent, 1);
+    shakeLooseSlider.setNumDecimalPlacesToDisplay(0);
+    shakeLooseSlider.setTextValueSuffix("%");
+    shakeLooseSlider.setDoubleClickReturnValue(true, PercussionSynthesiser::defaultLoosePercent);
+    shakeLooseSlider.setValue(processorRef.getLoosePercent(), juce::dontSendNotification);
+    shakeLooseValueInput.refreshDisplay();
+    shakeLooseSlider.onValueChange = [this]
+    {
+        processorRef.setLoosePercent(static_cast<int>(shakeLooseSlider.getValue()));
+    };
+
     configureSampleTab(inputControlButton);
     inputControlButton.setClickingTogglesState(true);
     inputControlButton.setTooltip("Trigger hits from a microphone or routed audio. Click Input routing for setup.");
@@ -1150,7 +1193,9 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     sampleGrid.setSampleGroups(processorRef.getSampleGroups());
     sampleGrid.onEdit = [this] (int group)
     {
-        setLivePlayGroup(-1);
+        if (livePlayGroup >= 0)
+            return;
+
         shakeButton.setToggleState(false, juce::dontSendNotification);
         selectSampleGroupForEditing(group);
         setSampleEffectsModalVisible(true);
@@ -1160,6 +1205,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
         selectSampleGroupForEditing(group);
         setLivePlayGroup(group);
     };
+    sampleGrid.onAudition = [this] (int note) { return processorRef.auditionSample(note); };
     addAndMakeVisible(sampleGrid);
 
     livePlaySurface = std::make_unique<SampleEffectsModalSurface>();
@@ -1228,11 +1274,13 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     refreshApplyToAllButton();
     resized();
     setSampleEffectsModalVisible(false);
-    startTimerHz(30);
+    startTimer(editorRefreshTimerId, 1000 / 30);
 }
 
 AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
 {
+    stopTimer(editorRefreshTimerId);
+    stopTimer(shakeFallbackTimerId);
     processorRef.setInputControlTarget(-1);
     inputControlMidi.setActive(false);
 #if JUCE_MAC
@@ -1243,6 +1291,7 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     removeMouseListener(&shakeMouseListener);
     shakeButton.onClick = {};
     trackMidiButton.onClick = {};
+    shakeLooseSlider.onValueChange = {};
     inputRoutingButton.onClick = {};
     virtualMidi.release();
     midiDragButton.onDrag = {};
@@ -1251,9 +1300,9 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     equaliserEditor.endDrag();
     sampleWaveformEditor.endDrag();
     equaliserEditor.onSelected = {};
-    stopTimer();
     sampleGrid.onEdit = {};
     sampleGrid.onLivePlay = {};
+    sampleGrid.onAudition = {};
     for (const auto& binding : sampleSpecificSliderBindings)
     {
         binding.slider->removeMouseListener(this);
@@ -1271,7 +1320,9 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     // Clear L&F pointers before destroying the owned look and feel.
     rzhavSlider.setLookAndFeel(nullptr);
     sustainSlider.setLookAndFeel(nullptr);
+    transientFadeSlider.setLookAndFeel(nullptr);
     ottSlider.setLookAndFeel(nullptr);
+    shakeLooseSlider.setLookAndFeel(nullptr);
     noiseModulationSlider.setLookAndFeel(nullptr);
     noiseGainSlider.setLookAndFeel(nullptr);
     noiseSourceSelector.onChange = {};
@@ -1517,7 +1568,6 @@ void AudioPluginAudioProcessorEditor::setLivePlayGroup(int group)
         setSampleEffectsModalVisible(false);
     livePlayGroup = group;
     shakeButton.setToggleState(false, juce::dontSendNotification);
-    shakeGesture.reset();
     if (livePlaySurface != nullptr)
         livePlaySurface->setVisible(visible);
     if (livePlayCloseButton != nullptr)
@@ -1526,6 +1576,9 @@ void AudioPluginAudioProcessorEditor::setLivePlayGroup(int group)
     if (visible)
     {
         trackMidiButton.toFront(false);
+        shakeLooseSlider.toFront(false);
+        shakeLooseLabel.toFront(false);
+        shakeLooseValueInput.toFront(false);
         inputControlButton.toFront(false);
         inputRoutingButton.toFront(false);
     }
@@ -1537,8 +1590,6 @@ void AudioPluginAudioProcessorEditor::setLivePlayGroup(int group)
 
 void AudioPluginAudioProcessorEditor::setSampleEffectsModalVisible(bool shouldBeVisible)
 {
-    if (shouldBeVisible && livePlayGroup >= 0)
-        setLivePlayGroup(-1);
     sampleEffectsModalOpen = shouldBeVisible;
     if (!shouldBeVisible)
         shakeButton.setToggleState(false, juce::dontSendNotification);
@@ -1550,7 +1601,8 @@ void AudioPluginAudioProcessorEditor::setSampleEffectsModalVisible(bool shouldBe
 
     updateSampleEditorTabVisibility();
     juce::Component* const globalComponents[] = {
-        &rzhavSlider, &rzhavLabel, &sustainSlider, &sustainLabel, &ottSlider, &ottLabel
+        &rzhavSlider, &rzhavLabel, &sustainSlider, &sustainLabel,
+        &transientFadeSlider, &transientFadeLabel, &ottSlider, &ottLabel
     };
     for (auto* component : globalComponents)
         component->setVisible(!shouldBeVisible);
@@ -1735,12 +1787,21 @@ void AudioPluginAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
     if (!event.mods.isLeftButtonDown())
         return;
 
-    // Child controls receive their own mouse events. Only an actual click on
-    // the otherwise empty editor background dismisses the modal.
-    if (sampleEffectsModalOpen && event.eventComponent == this)
+    // Dismiss from the editor background. Child controls keep their own clicks.
+    if (event.eventComponent == this)
     {
-        setSampleEffectsModalVisible(false);
-        return;
+        if (livePlayGroup >= 0 && livePlaySurface != nullptr
+            && !isOverLooseControl(event.position)
+            && !livePlaySurface->getBounds().toFloat().contains(event.position))
+        {
+            setLivePlayGroup(-1);
+            return;
+        }
+        if (sampleEffectsModalOpen)
+        {
+            setSampleEffectsModalVisible(false);
+            return;
+        }
     }
 
     for (const auto& binding : sampleSpecificSliderBindings)
@@ -1757,6 +1818,9 @@ void AudioPluginAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
 
 bool AudioPluginAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
+    if (hasKeyboardFocus(false) && sampleGrid.keyPressed(key))
+        return true;
+
     auto* parameter = getSelectedApplyToAllParameter();
     if (parameter == nullptr)
         return juce::AudioProcessorEditor::keyPressed(key);
@@ -1950,6 +2014,16 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
     processorRef.setInputControlTarget(inputControl && isShowing() ? groups[static_cast<size_t>(group)].midiNote : -1,
                                        trackMidi);
     shakeButton.setVisible(shakeEligible && sampleEffectsModalOpen);
+    shakeLooseSlider.setVisible(shakeEligible);
+    shakeLooseLabel.setVisible(shakeEligible);
+    shakeLooseValueInput.setVisible(shakeEligible);
+    if (shakeEligible)
+    {
+        const double previous = shakeLooseSlider.getValue();
+        shakeLooseSlider.setValue(processorRef.getLoosePercent(), juce::dontSendNotification);
+        if (shakeLooseSlider.getValue() != previous)
+            shakeLooseValueInput.refreshDisplay();
+    }
     trackMidiButton.setVisible(shakeEligible || nonDirectional);
     trackMidiButton.setButtonText(livePlayGroup >= 0 && !nonDirectional
         ? (trackMidi ? "TRACK MIDI: ON" : "TRACK MIDI: OFF") : "TRACK MIDI");
@@ -1967,6 +2041,9 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
     if (!shakeEligible)
         shakeButton.setToggleState(false, juce::dontSendNotification);
     const bool wantsShake = shakeEligible && isShowing() && shakeButton.getToggleState();
+    if (wantsShake != shakeSessionActive || (wantsShake && group != liveMidiGroup))
+        shakeGesture.reset();
+    shakeSessionActive = wantsShake;
     sampleGrid.setShakeGroup(wantsShake ? group : -1);
     livePlayInstruction.setColour(juce::Label::textColourId,
         nonDirectional || wantsShake ? juce::Colours::black : juce::Colour(0xff716c6c));
@@ -1983,13 +2060,13 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
         nextTouchpadHitMs = 0.0;
         liveMidiGroup = group;
         liveMidiInput = input;
-        shakeGesture.reset();
+        shakeGesture.resetStrokeHistory();
         resetShakeMidiInputCheck();
-        liveMidiNotes = { -1, -1 };
+        liveMidiNotes = { -1, -1, -1 };
         if (listening)
         {
             const auto& primary = groups[static_cast<size_t>(group)];
-            liveMidiNotes = { primary.midiNote, primary.downMidiNote };
+            liveMidiNotes = { primary.midiNote, primary.downMidiNote, primary.accentMidiNote };
             if (touchpad)
             {
                 const auto alternate = std::find_if(groups.begin(), groups.end(), [&] (const auto& candidate)
@@ -1999,7 +2076,7 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
                 liveMidiNotes[1] = alternate != groups.end() ? alternate->midiNote : primary.midiNote;
             }
         }
-        processorRef.setLivePlayNotes(trackMidi ? -1 : liveMidiNotes[0], liveMidiNotes[1]);
+        processorRef.setLivePlayNotes(trackMidi ? -1 : liveMidiNotes[0], liveMidiNotes[1], liveMidiNotes[2]);
         processorRef.setShakeVirtualMidiActive(listening && trackMidi);
         if (listening && trackMidi)
             processorRef.requestShakeSequenceReset();
@@ -2016,9 +2093,15 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
     if (ready != virtualMidiWasReady)
     {
         virtualMidiWasReady = ready;
-        shakeGesture.reset();
+        shakeGesture.resetStrokeHistory();
         if (ready)
             processorRef.requestShakeSequenceReset();
+    }
+    const auto generation = processorRef.getShakeResetGeneration();
+    if (generation != observedShakeResetGeneration)
+    {
+        observedShakeResetGeneration = generation;
+        shakeGesture.resetStrokeHistory();
     }
     if (monitorInput != shakeMidiInputMonitoring)
     {
@@ -2045,17 +2128,19 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
         : "Move to audition the selected sample internally. Enable TRACK MIDI to send notes through the DAW input.");
 }
 
-bool AudioPluginAudioProcessorEditor::triggerLiveHit(int velocity, bool alternate)
+bool AudioPluginAudioProcessorEditor::triggerLiveHit(int velocity, size_t noteIndex)
 {
-    const int note = liveMidiNotes[alternate ? 1 : 0];
-    if (!liveMidiListening || note < 0)
+    if (!liveMidiListening || noteIndex >= liveMidiNotes.size())
+        return false;
+    const int note = liveMidiNotes[noteIndex];
+    if (note < 0)
         return false;
     if (liveMidiInput > 0)
     {
         watchShakeMidiInput(note);
         return virtualMidi.trigger(note, velocity);
     }
-    return processorRef.triggerLivePlay(velocity, alternate);
+    return processorRef.triggerLivePlay(velocity, noteIndex);
 }
 
 void AudioPluginAudioProcessorEditor::handleTouchpadHit(int velocity, std::optional<juce::Point<float>> touch,
@@ -2069,12 +2154,19 @@ void AudioPluginAudioProcessorEditor::handleTouchpadHit(int velocity, std::optio
     constexpr float centreMax = 1.0f - touchpadCentreInset;
     const bool edge = touch && (touch->x < touchpadCentreInset || touch->x > centreMax
                              || touch->y < touchpadCentreInset || touch->y > centreMax);
-    const bool accepted = triggerLiveHit(velocity, edge);
+    const bool accepted = triggerLiveHit(velocity, edge ? 1 : 0);
     if (accepted)
         nextTouchpadHitMs = pressedMs + touchpadHitIntervalMs;
 #if JUCE_MAC && JUCE_DEBUG
     TrackpadPlayView::logMidiHit(liveMidiNotes[edge ? 1 : 0], velocity, liveMidiInput > 0, accepted);
 #endif
+}
+
+bool AudioPluginAudioProcessorEditor::isOverLooseControl(juce::Point<float> position) const noexcept
+{
+    return shakeLooseSlider.isVisible()
+        && shakeLooseSlider.getBounds().getUnion(shakeLooseValueInput.getBounds())
+            .getUnion(shakeLooseLabel.getBounds()).toFloat().contains(position);
 }
 
 void AudioPluginAudioProcessorEditor::handleShakeMouseMove(const juce::MouseEvent& event)
@@ -2087,28 +2179,51 @@ void AudioPluginAudioProcessorEditor::handleShakeMouseMove(const juce::MouseEven
         return;
     const auto position = event.getEventRelativeTo(this).position;
     if (!getLocalBounds().toFloat().contains(position)
+        || isOverLooseControl(position)
         || (livePlayGroup >= 0 && (!livePlaySurface->getBounds().toFloat().contains(position)
             || event.eventComponent == &trackMidiButton)))
     {
         shakeGesture.rebase();
         return;
     }
-    const auto generation = processorRef.getShakeResetGeneration();
-    if (generation != observedShakeResetGeneration)
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    const double previousDeadline = shakeGesture.getFallbackDeadlineMs();
+    shakeGesture.move(position, nowMs, static_cast<float>(getWidth()),
+                      processorRef.getVelocityGroupRange(liveMidiNotes[0], 3),
+                      hasPreviousShakeDownStarted(),
+                      [this] (const ShakeGesture::Hit& hit)
     {
-        observedShakeResetGeneration = generation;
-        shakeGesture.reset();
-    }
-    const auto previous = shakeGesture;
-    if (const auto velocity = shakeGesture.move(position, juce::Time::getMillisecondCounterHiRes(),
-                                                static_cast<float>(getWidth())))
-    {
-        if (!triggerLiveHit(*velocity, shakeGesture.isDownStroke()))
-        {
-            shakeGesture = previous;
-            shakeGesture.rebase();
-        }
-    }
+        return acceptShakeHit(hit);
+    });
+    if (shakeGesture.getFallbackDeadlineMs() != previousDeadline)
+        scheduleShakeFallback(nowMs);
+}
+
+void AudioPluginAudioProcessorEditor::scheduleShakeFallback(double nowMs)
+{
+    const double deadline = shakeGesture.getFallbackDeadlineMs();
+    if (deadline > 0.0)
+        startTimer(shakeFallbackTimerId, juce::jmax(1, static_cast<int>(std::ceil(deadline - nowMs))));
+    else
+        stopTimer(shakeFallbackTimerId);
+}
+
+bool AudioPluginAudioProcessorEditor::hasPreviousShakeDownStarted() const noexcept
+{
+    return processorRef.getDownPlaybackGeneration(liveMidiNotes[0]) != downPlaybackGenerationBeforeSend;
+}
+
+bool AudioPluginAudioProcessorEditor::acceptShakeHit(const ShakeGesture::Hit& hit)
+{
+    const auto noteIndex = static_cast<size_t>(hit.note);
+    const bool sendsDown = hit.note != ShakeGesture::Note::up;
+    const auto generation = sendsDown ? processorRef.getDownPlaybackGeneration(liveMidiNotes[0]) : 0u;
+    if (!triggerLiveHit(hit.velocity, noteIndex))
+        return false;
+
+    if (sendsDown)
+        downPlaybackGenerationBeforeSend = generation;
+    return true;
 }
 
 void AudioPluginAudioProcessorEditor::startRecordedMidiDrag()
@@ -2137,8 +2252,24 @@ void AudioPluginAudioProcessorEditor::insertRecordedMidi()
     updateShakeMode();
 }
 
-void AudioPluginAudioProcessorEditor::timerCallback()
+void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
 {
+    if (timerId == shakeFallbackTimerId)
+    {
+        updateShakeMode();
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        if (shakeSessionActive && liveMidiListening)
+        {
+            shakeGesture.finishFallback(nowMs, static_cast<float>(getWidth()),
+                                        processorRef.getVelocityGroupRange(liveMidiNotes[0], 3), hasPreviousShakeDownStarted(),
+                                        [this] (const ShakeGesture::Hit& hit)
+            {
+                return acceptShakeHit(hit);
+            });
+        }
+        scheduleShakeFallback(nowMs);
+        return;
+    }
 #if JUCE_DEBUG
     using TraceEvent = AudioPluginAudioProcessor::InputControlTraceEvent;
     const auto* instance = static_cast<const void*>(&processorRef);
@@ -2269,7 +2400,8 @@ void AudioPluginAudioProcessorEditor::resized()
 
     placeKnobWithLabel(rzhavSlider, rzhavLabel, editorPadding, 222);
     placeKnobWithLabel(sustainSlider, sustainLabel, editorPadding + 81, 222);
-    placeKnobWithLabel(ottSlider, ottLabel, editorPadding + 162, 222);
+    placeKnobWithLabel(transientFadeSlider, transientFadeLabel, editorPadding + 162, 222);
+    placeKnobWithLabel(ottSlider, ottLabel, editorPadding + 243, 222);
     const auto contentBounds = getLocalBounds().reduced(editorPadding);
     const int noisePanelWidth = juce::roundToInt(contentBounds.getWidth() * 0.3f);
     const int noisePanelHeight = juce::roundToInt(contentBounds.getHeight() * 0.6f);
@@ -2322,6 +2454,9 @@ void AudioPluginAudioProcessorEditor::resized()
                               modalBounds.getY() + 14, tabWidth, tabHeight);
     shakeButton.setBounds(modalBounds.getRight() - 100, modalBounds.getY() + 14, 86, tabHeight);
     trackMidiButton.setBounds(shakeButton.getX(), shakeButton.getBottom() + 6, 86, 26);
+    const int shakeKnobCentreY = trackMidiButton.getBottom() + 34;
+    placeKnobWithValueAndLabel(shakeLooseSlider, shakeLooseLabel, shakeLooseValueInput,
+                               trackMidiButton.getBounds().getCentreX() - labelWidth / 2, shakeKnobCentreY);
     if (livePlaySurface != nullptr)
     {
         const auto area = sampleGrid.getBounds().getUnion(noiseBounds);
@@ -2341,7 +2476,14 @@ void AudioPluginAudioProcessorEditor::resized()
                                          inputControlButton.getWidth(), 24);
         }
         else if (livePlayGroup >= 0)
+        {
             trackMidiButton.setBounds(area.getCentreX() - 90, area.getBottom() - 48, 180, 30);
+            constexpr int knobHeightBelowCentre = knobSize / 2 + labelGap + labelHeight
+                                                + valueLabelGap + valueInputHeight;
+            const int knobCentreY = area.getY() - 12 - knobHeightBelowCentre;
+            placeKnobWithValueAndLabel(shakeLooseSlider, shakeLooseLabel, shakeLooseValueInput,
+                                       area.getCentreX() - labelWidth / 2, knobCentreY);
+        }
 #if JUCE_MAC
         if (trackpadPlayView != nullptr)
         {

@@ -3,7 +3,8 @@
 
 namespace
 {
-constexpr int pageSize = 9;
+constexpr int columns = 3;
+constexpr int pageSize = columns * 3;
 constexpr int cellGap = 12;
 const juce::Colour idle(0xff8e8b8b), active(0xffca7a7a);
 
@@ -30,8 +31,10 @@ public:
     Cell(SampleGroupSelector& parent, int number) : owner(parent), sampleNumber(number)
     {
         for (auto* button : { &lp, &ed, &rp })
+        {
             addChildComponent(*button);
-        addMouseListener(this, true);
+            button->addMouseListener(this, false);
+        }
         lp.setTooltip("Open live play area");
         ed.setTooltip("Edit sample");
         rp.setTooltip("Replace sample (not yet available)");
@@ -46,16 +49,22 @@ public:
                 owner.onEdit(editGroup);
         };
     }
-    ~Cell() override { removeMouseListener(this); }
+    ~Cell() override
+    {
+        for (auto* button : { &lp, &ed, &rp })
+            button->removeMouseListener(this);
+    }
 
     void paint(juce::Graphics& g) override
     {
         auto bounds = getLocalBounds();
         g.fillAll(juce::Colour(0xffd9d9d9));
-        g.setColour(hovered ? juce::Colours::black : playing ? active : idle);
+        const auto textColour = actionsVisible ? juce::Colours::black : playing ? active : idle;
+        g.setColour(playing ? active : textColour);
         g.drawRect(bounds, 1);
+        g.setColour(textColour);
         g.setFont(juce::Font(juce::FontOptions(13.0f)));
-        if (!hovered)
+        if (!actionsVisible)
             g.drawFittedText(notes, bounds.reduced(10).withHeight(44),
                              juce::Justification::topLeft, 3);
         g.setFont(juce::Font(juce::FontOptions(18.0f)));
@@ -70,20 +79,56 @@ public:
         ed.setBounds(left + diameter + gap, 8, diameter, diameter);
         rp.setBounds(left + (diameter + gap) * 2, 8, diameter, diameter);
     }
-    void mouseEnter(const juce::MouseEvent&) override { updateHover(); }
-    void mouseExit(const juce::MouseEvent&) override { updateHover(); }
-    void updateHover()
+    void mouseEnter(const juce::MouseEvent& event) override { updatePointerSelection(event); }
+    void mouseMove(const juce::MouseEvent& event) override { updatePointerSelection(event); }
+    void mouseExit(const juce::MouseEvent&) override { updateActions(); }
+    void updatePointerSelection(const juce::MouseEvent& event)
     {
-        hovered = isMouseOver(true);
+        // Page changes and button visibility can generate mouse events under
+        // a stationary pointer. Keep keyboard selection until the mouse moves.
+        const bool stationary = owner.keyboardSelectionPointer && event.source.isMouse()
+            && event.source.getScreenPosition().roundToInt() == *owner.keyboardSelectionPointer;
+        if (!stationary)
+        {
+            owner.keyboardSelectionPointer.reset();
+            if (owner.selectedCell != nullptr && owner.selectedCell != this)
+                owner.setSelectedCell(nullptr);
+        }
+        updateActions();
+    }
+    void mouseUp(const juce::MouseEvent& event) override
+    {
+        if (event.eventComponent != this || !event.mods.isLeftButtonDown()
+            || event.mouseWasDraggedSinceMouseDown() || !getLocalBounds().toFloat().contains(event.position))
+            return;
+
+        owner.grabKeyboardFocus();
+        owner.keyboardSelectionPointer.reset();
+        owner.setSelectedCell(this);
+        audition();
+    }
+    void audition()
+    {
+        if (owner.onAudition && !auditionNotes.empty() && owner.onAudition(auditionNotes[nextAudition]))
+            nextAudition = (nextAudition + 1) % auditionNotes.size();
+    }
+    void updateActions()
+    {
+        const bool showActions = owner.selectedCell != nullptr ? owner.selectedCell == this : isMouseOver(true);
+        if (showActions == actionsVisible)
+            return;
+        actionsVisible = showActions;
         for (auto* button : { &lp, &ed, &rp })
-            button->setVisible(hovered);
+            button->setVisible(actionsVisible);
         repaint();
     }
     SampleGroupSelector& owner;
     int sampleNumber, editGroup = -1, firstPitchGroup = -1, directionalGroup = -1;
     std::vector<int> groups;
+    std::vector<int> auditionNotes;
+    size_t nextAudition = 0;
     juce::String notes;
-    bool playing = false, hovered = false;
+    bool playing = false, actionsVisible = false;
     CircleButton lp { "LP" }, ed { "ED" }, rp { "RP" };
 };
 
@@ -100,12 +145,17 @@ public:
     bool playing = false;
 };
 
-SampleGroupSelector::SampleGroupSelector() = default;
+SampleGroupSelector::SampleGroupSelector()
+{
+    setWantsKeyboardFocus(true);
+}
 SampleGroupSelector::~SampleGroupSelector() = default;
 
 void SampleGroupSelector::setSampleGroups(
     const std::vector<PercussionSampleLibrary::SampleGroupInfo>& groups)
 {
+    selectedCell = nullptr;
+    keyboardSelectionPointer.reset();
     cells.clear();
     pages.clear();
     groupPlaying.assign(groups.size(), false);
@@ -122,6 +172,7 @@ void SampleGroupSelector::setSampleGroups(
         }
         auto& cell = **found;
         cell.groups.push_back(i);
+        cell.auditionNotes.push_back(group.midiNote);
         if (cell.editGroup < 0)
             cell.editGroup = i;
         if (cell.firstPitchGroup < 0 || group.pitchIndex < groups[static_cast<size_t>(cell.firstPitchGroup)].pitchIndex)
@@ -131,6 +182,7 @@ void SampleGroupSelector::setSampleGroups(
         cell.notes += juce::MidiMessage::getMidiNoteName(group.midiNote, true, true, 3);
         if (group.hasDirectionalSamples)
         {
+            cell.auditionNotes.push_back(group.downMidiNote);
             cell.notes += " / " + juce::MidiMessage::getMidiNoteName(group.downMidiNote, true, true, 3);
             if (cell.directionalGroup < 0)
                 cell.directionalGroup = i;
@@ -149,12 +201,63 @@ void SampleGroupSelector::setSampleGroups(
 
 void SampleGroupSelector::selectPage(int page)
 {
+    setSelectedCell(nullptr);
     selectedPage = page;
     for (int i = 0; i < static_cast<int>(cells.size()); ++i)
         cells[static_cast<size_t>(i)]->setVisible(i / pageSize == page);
     for (int i = 0; i < static_cast<int>(pages.size()); ++i)
         pages[static_cast<size_t>(i)]->setToggleState(i == page, juce::dontSendNotification);
     resized();
+}
+
+void SampleGroupSelector::setSelectedCell(Cell* cell)
+{
+    if (cell == nullptr)
+        keyboardSelectionPointer.reset();
+    if (selectedCell == cell)
+        return;
+    selectedCell = cell;
+    for (auto& pad : cells)
+        pad->updateActions();
+}
+
+bool SampleGroupSelector::keyPressed(const juce::KeyPress& key)
+{
+    if (!isShowing() || cells.empty() || key.getModifiers().isAnyModifierKeyDown())
+        return false;
+
+    const int code = key.getKeyCode();
+    int offset = 0;
+    if (code == juce::KeyPress::leftKey)
+        offset = -1;
+    else if (code == juce::KeyPress::rightKey)
+        offset = 1;
+    else if (code == juce::KeyPress::upKey)
+        offset = -columns;
+    else if (code == juce::KeyPress::downKey)
+        offset = columns;
+    else
+        return false;
+
+    const auto current = std::find_if(cells.begin(), cells.end(), [this] (const auto& cell)
+    {
+        return selectedCell != nullptr ? cell.get() == selectedCell
+                                       : cell->isVisible() && cell->isMouseOver(true);
+    });
+    const int next = current == cells.end() ? selectedPage * pageSize
+                                            : static_cast<int>(current - cells.begin()) + offset;
+    if (next < 0 || next >= static_cast<int>(cells.size()))
+        return true;
+
+    grabKeyboardFocus();
+    const int page = next / pageSize;
+    if (page != selectedPage)
+        selectPage(page);
+    keyboardSelectionPointer = juce::Desktop::getInstance().getMainMouseSource().getScreenPosition().roundToInt();
+    auto& cell = *cells[static_cast<size_t>(next)];
+    setSelectedCell(&cell);
+    cell.audition();
+    return true;
 }
 
 void SampleGroupSelector::setGroupPlaying(int groupIndex, bool playing)
@@ -210,10 +313,10 @@ void SampleGroupSelector::resized()
     const int gridHeight = juce::jmax(0, getHeight() - 28);
     for (int i = 0; i < static_cast<int>(cells.size()); ++i)
     {
-        const int slot = i % pageSize, col = slot % 3, row = slot / 3;
-        const int left = col * (getWidth() + cellGap) / 3;
+        const int slot = i % pageSize, col = slot % columns, row = slot / columns;
+        const int left = col * (getWidth() + cellGap) / columns;
         const int top = row * (gridHeight + cellGap) / 3;
-        const int right = (col + 1) * (getWidth() + cellGap) / 3 - cellGap;
+        const int right = (col + 1) * (getWidth() + cellGap) / columns - cellGap;
         const int bottom = (row + 1) * (gridHeight + cellGap) / 3 - cellGap;
         cells[static_cast<size_t>(i)]->setBounds(left, top, juce::jmax(0, right - left), juce::jmax(0, bottom - top));
     }

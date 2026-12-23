@@ -4,6 +4,7 @@
 #include "Playback/VelocityLayerGain.h"
 
 #include <cmath>
+#include <limits>
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
@@ -48,7 +49,9 @@ void PercussionVoice::startNote(int midiNoteNumber,
     currentSound = dynamic_cast<PercussionSound*>(sound);
     playheadSequence = playheadSequenceCounter != nullptr
         ? playheadSequenceCounter->fetch_add(1, std::memory_order_relaxed) + 1 : 0;
-    beginPlayback(velocity);
+    const bool accented = nextNoteAccent;
+    nextNoteAccent = false;
+    beginPlayback(velocity, accented);
     publishPlayhead();
 }
 
@@ -77,16 +80,39 @@ bool PercussionVoice::isPlayingDirectionalSample(int midiNote, SampleDirection d
         && currentSound->getMidiRootNote() == midiNote && currentSound->getDirection() == direction;
 }
 
-void PercussionVoice::fadeOutForOppositeSample() noexcept
+void PercussionVoice::fadeOutForOppositeSample(double incomingTransientMs, double tailFraction, double samplesPerMs) noexcept
 {
     // Further hits must not postpone a fade that is already scheduled.
     if (currentSound != nullptr && currentSound->getDirection() != SampleDirection::none
         && chokeFadeRemaining == 0)
     {
-        const size_t index = currentSound->getDirection() == SampleDirection::up ? 0 : 1;
+        double remainingFrames = 0.0;
+        if (!sourceFinished)
+        {
+            if (isRealtimeWarping)
+            {
+                const double endSeconds = playbackState.regionEnd / juce::jmax(1.0, playbackState.activeSourceSampleRate);
+                const double remainingSeconds = endSeconds - realtimeWarpPlayer.getCurrentSourceTimeSec();
+                const double timeRatio = currentSound->warpTimeRatioForTarget(getCurrentHostBpm());
+                remainingFrames = remainingSeconds * timeRatio * samplesPerMs * 1000.0;
+            }
+            else
+            {
+                updateSampleRendererPitchRatio();
+                remainingFrames = (playbackState.regionEnd - playbackState.sourceSamplePosition)
+                    / juce::jmax(1e-9, playbackState.pitchRatio);
+            }
+        }
+
+        const double maxFrames = std::isfinite(remainingFrames)
+            ? juce::jlimit(1.0, static_cast<double>(std::numeric_limits<int>::max()), std::ceil(remainingFrames))
+            : 1.0;
+        const double defaultFrames = juce::jlimit(1.0, maxFrames,
+            std::round(samplesPerMs * incomingTransientMs));
+        const int fadeSamples = static_cast<int>(std::round(defaultFrames + tailFraction * (maxFrames - defaultFrames)));
         chokeDelayRemaining = formantDelayActive ? chokeLatencySamples : 0;
-        chokeFadeRemaining = chokeFadeSamples[index];
-        chokeFadeScale = chokeFadeScales[index];
+        chokeFadeRemaining = fadeSamples;
+        chokeFadeScale = 1.0f / static_cast<float>(juce::jmax(1, fadeSamples - 1));
     }
 }
 
@@ -100,13 +126,6 @@ void PercussionVoice::prepareRealtimeWarpResources(double playbackSampleRate, in
     chokeLatencySamples = FormantShifter::latencySamples
         + PsolaFormantShifter::latencyForSampleRate(playbackSampleRate);
     noiseTriggerDelay.prepare(chokeLatencySamples);
-    constexpr std::array<double, 2> fadeSeconds { 0.04, 0.13 };
-    for (size_t i = 0; i < fadeSeconds.size(); ++i)
-    {
-        chokeFadeSamples[i] = juce::jmax(1, static_cast<int>(std::round(
-            SampleEqualiser::validSampleRate(playbackSampleRate) * fadeSeconds[i])));
-        chokeFadeScales[i] = 1.0f / static_cast<float>(juce::jmax(1, chokeFadeSamples[i] - 1));
-    }
     formantDrainSamples = FormantShifter::tailSamples
                           + PsolaFormantShifter::tailForSampleRate(playbackSampleRate);
     realtimeWarpPlayer.prepare(playbackSampleRate, 2, samplesPerBlock);
@@ -148,9 +167,18 @@ void PercussionVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         if (choking)
             count = juce::jmin(count, chokeDelayRemaining > 0 ? chokeDelayRemaining : chokeFadeRemaining);
         voiceScratch.clear();
-        noiseHits.fill(0.0f);
+        noiseHits.fill({});
         if (!draining)
             renderSourceBlock(voiceScratch, 0, count);
+
+        if (directionalAttackRemaining > 0 && count > 0)
+        {
+            const int fadeCount = juce::jmin(count, directionalAttackRemaining);
+            const float startGain = 1.0f - static_cast<float>(directionalAttackRemaining) * directionalAttackScale;
+            directionalAttackRemaining -= fadeCount;
+            const float endGain = 1.0f - static_cast<float>(directionalAttackRemaining) * directionalAttackScale;
+            voiceScratch.applyGainRamp(0, fadeCount, startGain, endGain);
+        }
 
         auto* left = voiceScratch.getWritePointer(0);
         auto* right = voiceScratch.getWritePointer(1);
@@ -191,10 +219,10 @@ void PercussionVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                     right[i] *= chokeGain;
                 }
             }
-            const float rawNoiseHit = noiseHits[static_cast<size_t>(i)];
-            const float noiseHit = (formantDelayActive ? noiseTriggerDelay.process(rawNoiseHit) : rawNoiseHit)
-                * chokeGain;
-            if (noiseSidechain != nullptr && noiseHit > 0.0f)
+            const auto rawNoiseHit = noiseHits[static_cast<size_t>(i)];
+            auto noiseHit = formantDelayActive ? noiseTriggerDelay.process(rawNoiseHit) : rawNoiseHit;
+            noiseHit.strength *= chokeGain;
+            if (noiseSidechain != nullptr && noiseHit.strength > 0.0f)
                 noiseSidechain->addHit(spectrumNote, startSample + rendered + i, noiseHit);
             if (sampleSpectrum != nullptr)
                 sampleSpectrum->add(spectrumNote, startSample + rendered + i,
@@ -307,6 +335,13 @@ void PercussionVoice::renderSourceBlock(juce::AudioBuffer<float>& outputBuffer,
     const float punchAmount = getCurrentSamplePunchAmount();
     const bool hasTransientData = (metadata != nullptr && !metadata->transients.empty());
     const float sustainMakeupGain = SustainTailShaper::getMakeupGain(sustainAmount, hasTransientData);
+    double transientFadeSeconds = 0.0;
+    if (transientFadeParam != nullptr && currentSound->isWarpEnabled() && sustainShaper.shouldShape(sustainAmount))
+    {
+        const float fadeMs = transientFadeParam->load(std::memory_order_relaxed);
+        if (std::isfinite(fadeMs))
+            transientFadeSeconds = 0.001 * juce::jlimit(0.0f, PluginParameters::transientFadeMsMaximum, fadeMs);
+    }
 
     if (isRealtimeWarping && realtimeWarpPlayer.isReady() && hostBpmParam != nullptr)
     {
@@ -329,6 +364,7 @@ void PercussionVoice::renderSourceBlock(juce::AudioBuffer<float>& outputBuffer,
                                                       metadata,
                                                       sustainAmount,
                                                       sustainMakeupGain,
+                                                      transientFadeSeconds,
                                                       effectiveSamplePitchRatio,
                                                       sustainShaper,
                                                       noteStartDeclicker,
@@ -367,6 +403,7 @@ void PercussionVoice::renderSourceBlock(juce::AudioBuffer<float>& outputBuffer,
                                              metadata,
                                              sustainAmount,
                                              sustainMakeupGain,
+                                             transientFadeSeconds,
                                              sustainShaper,
                                              noteStartDeclicker,
                                              noiseTrigger, noiseHits.data());
@@ -382,6 +419,15 @@ void PercussionVoice::renderSourceBlock(juce::AudioBuffer<float>& outputBuffer,
         }
         publishPlayhead();
     }
+}
+
+PercussionVoice::PlayheadSnapshot PercussionVoice::getPlayheadSnapshot() const noexcept
+{
+    const uint64_t snapshot = playheadSnapshot.load(std::memory_order_relaxed);
+    return { snapshot >> 26,
+             static_cast<int>((snapshot >> 16) & 0xffULL) - 1,
+             static_cast<SampleDirection>((snapshot >> 24) & 0x03ULL),
+             static_cast<float>(snapshot & 0xffffULL) / 65535.0f };
 }
 
 void PercussionVoice::publishPlayhead() noexcept
@@ -409,14 +455,17 @@ void PercussionVoice::publishPlayhead() noexcept
     const auto progress = static_cast<uint64_t>(std::round(juce::jlimit(0.0, 1.0,
         (sourceFrame - first) / (last - first)) * 65534.0));
     const auto note = static_cast<uint64_t>(currentSound->getMidiRootNote() + 1);
-    const uint64_t snapshot = ((playheadSequence & 0xffffffffffULL) << 24)
+    const auto direction = static_cast<uint64_t>(currentSound->getDirection());
+    // Keep the actual source direction in the same atomic as its progress.
+    const uint64_t snapshot = (playheadSequence << 26) | (direction << 24)
                             | ((note & 0xffULL) << 16) | progress;
     playheadSnapshot.store(snapshot, std::memory_order_relaxed);
 }
 
-void PercussionVoice::beginPlayback(float velocity)
+void PercussionVoice::beginPlayback(float velocity, bool accented)
 {
     chokeDelayRemaining = chokeFadeRemaining = 0;
+    directionalAttackRemaining = 0;
     sourceFinished = false;
     equaliserTailReserved = false;
     effectTailRemaining = 0;
@@ -446,9 +495,8 @@ void PercussionVoice::beginPlayback(float velocity)
     sampleGain.setCurrentAndTargetValue(getCurrentSampleGain());
     sampleMonoAmount.reset(std::isfinite(sampleRate) && sampleRate > 0.0 ? sampleRate : 44100.0, 0.01);
     sampleMonoAmount.setCurrentAndTargetValue(getCurrentSampleMonoAmount());
-    const double panSampleRate = std::isfinite(sampleRate) && sampleRate >= 1000.0
-        && sampleRate <= 768000.0 ? sampleRate : 44100.0;
-    samplePan.reset(panSampleRate, 0.01);
+    const double validPlaybackRate = SampleEqualiser::validSampleRate(sampleRate);
+    samplePan.reset(validPlaybackRate, 0.01);
     samplePan.setCurrentAndTargetValue(getCurrentSamplePan());
     lastPanPosition = 0.0f;
     panNormalization = 1.0;
@@ -478,6 +526,14 @@ void PercussionVoice::beginPlayback(float velocity)
         ? sampleSpecificCache->getPitchRatioForMidiNote(currentSound->getMidiRootNote()) : 1.0;
     noteTapeMode = currentSound->isWarpEnabled() && sampleSpecificCache != nullptr
         && sampleSpecificCache->getLoopTapeModeForMidiNote(currentSound->getMidiRootNote());
+    const bool downSound = currentSound->getDirection() == SampleDirection::down;
+    noteMinimumStartSeconds = downSound && !accented ? 0.020 : 0.0;
+    if (downSound)
+    {
+        const double attackSeconds = accented ? 0.100 : 0.010;
+        directionalAttackRemaining = static_cast<int>(std::round(validPlaybackRate * attackSeconds));
+        directionalAttackScale = 1.0f / static_cast<float>(directionalAttackRemaining);
+    }
     noteTrimStart = sampleSpecificCache != nullptr
         ? sampleSpecificCache->getStartForMidiNote(currentSound->getMidiRootNote()) : 0.0f;
     noteTrimEndSeconds = sampleSpecificCache != nullptr
@@ -513,6 +569,8 @@ void PercussionVoice::beginPlayback(float velocity)
     if (currentSound->isOneShot())
     {
         updateSampleRendererPitchRatio();
+        noiseTrigger.setFollowAttackIntervals(currentSound->getOneShotNoiseAttackIntervals(
+            playbackState.regionStart, playbackState.regionEnd, playbackState.pitchRatio));
         return;
     }
 
@@ -586,6 +644,7 @@ void PercussionVoice::beginPlayback(float velocity)
 void PercussionVoice::clearActivePlayback()
 {
     chokeDelayRemaining = chokeFadeRemaining = 0;
+    directionalAttackRemaining = 0;
     playheadSnapshot.store(0, std::memory_order_relaxed);
     playheadSequence = 0;
     sourceFinished = false;
@@ -605,6 +664,7 @@ void PercussionVoice::clearActivePlayback()
     noteStartDeclicker.reset();
     notePitchRatio = 1.0;
     noteTapeMode = false;
+    noteMinimumStartSeconds = 0.0;
     noteTrimStart = 0.0f;
     noteTrimEndSeconds = 0.0f;
     nextLoopTrimStart = 0.0f;
@@ -1074,7 +1134,13 @@ std::pair<int, int> PercussionVoice::getTrimRegion(int sourceSamples,
         ? juce::jlimit(0.0, static_cast<double>(sourceSamples), std::ceil(removedFrames))
         : static_cast<double>(sourceSamples));
     const int last = juce::jmax(first + 1, sourceSamples - removed);
-    return { first, last };
+    if (noteMinimumStartSeconds == 0.0)
+        return { first, last };
+
+    // The offset is measured from the original file, respecting a later user trim.
+    const int minimumStart = static_cast<int>(juce::jlimit(0.0, static_cast<double>(last - 1),
+        std::round(noteMinimumStartSeconds * rate)));
+    return { juce::jmax(first, minimumStart), last };
 }
 
 void PercussionVoice::updateActivePlaybackRegion() noexcept

@@ -288,6 +288,10 @@ namespace PluginParameters
         layout.add(std::make_unique<juce::AudioParameterInt>(
             juce::ParameterID { abletonLinkId, 1 }, abletonLinkName,
             0, abletonLinkMaximum, 0));
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID { transientFadeMsId, 2 }, "Transient Fade",
+            juce::NormalisableRange<float>(0.0f, transientFadeMsMaximum, 1.0f),
+            transientFadeMsDefault, juce::AudioParameterFloatAttributes().withLabel("ms")));
         return layout;
     }
 }

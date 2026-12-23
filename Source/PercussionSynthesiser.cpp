@@ -1,8 +1,10 @@
 #include "PercussionSynthesiser.h"
 #include "PercussionVoice.h"
+#include "Effects/SampleEqualiser.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 void PercussionSynthesiser::renderAudioRange(juce::AudioBuffer<float>& output, int start, int count)
 {
@@ -27,9 +29,31 @@ bool PercussionSynthesiser::hasActiveVoices() const noexcept
                        [] (const auto* voice) { return voice->isVoiceActive(); });
 }
 
+bool PercussionSynthesiser::setLoosePercent(int amount) noexcept
+{
+    const int clamped = juce::jlimit(minimumLoosePercent, maximumLoosePercent, amount);
+    return loosePercent.exchange(clamped, std::memory_order_relaxed) != clamped;
+}
+
+uint32_t PercussionSynthesiser::getDownPlaybackGeneration(int rootNote) const noexcept
+{
+    return rootNote >= 0 && rootNote < static_cast<int>(downPlayback.size())
+        ? downPlayback[static_cast<size_t>(rootNote)].generation.load(std::memory_order_relaxed) : 0;
+}
+
+juce::Range<int> PercussionSynthesiser::getVelocityGroupRange(int rootNote, int groupIndex) const noexcept
+{
+    const auto it = noteLayers.find(rootNote);
+    if (it == noteLayers.end() || groupIndex < 1 || static_cast<size_t>(groupIndex) > it->second.groups.size())
+        return {};
+
+    const auto& group = it->second.groups[static_cast<size_t>(groupIndex - 1)];
+    return { group.minVelocity, group.maxVelocity + 1 };
+}
+
 void PercussionSynthesiser::clearLayerMappings()
 {
-    downNoteRoots.fill(-1);
+    directionalNoteRoots.fill(-1);
     registeredByMidiNote.clear();
     noteLayers.clear();
     resetPlaybackSequence();
@@ -144,7 +168,11 @@ void PercussionSynthesiser::finalizeLayerMappings()
                                                  groupCount,
                                                  group.minVelocity,
                                                  group.maxVelocity);
-                group.pools[static_cast<size_t>(item.direction)].sounds.push_back(item.sound);
+                auto& variations = group.pools[static_cast<size_t>(item.direction)].variations;
+                if (variations.empty() || variations.back().number != item.variationIndex)
+                    variations.push_back({ item.variationIndex, { item.sound } });
+                else
+                    variations.back().sounds.push_back(item.sound);
                 layers.hasDirectionalSamples |= item.direction != SampleDirection::none;
             }
         }
@@ -184,7 +212,7 @@ PercussionSynthesiser::VariationPool* PercussionSynthesiser::findNearestPool(
 
     const auto directionIndex = static_cast<size_t>(direction);
     auto& preferred = layers.groups[(size_t) preferredGroupIdx].pools[directionIndex];
-    if (!preferred.sounds.empty())
+    if (!preferred.variations.empty())
         return &preferred;
 
     for (int delta = 1; delta < (int) layers.groups.size(); ++delta)
@@ -193,7 +221,7 @@ PercussionSynthesiser::VariationPool* PercussionSynthesiser::findNearestPool(
         if (up < (int) layers.groups.size())
         {
             auto& pool = layers.groups[(size_t) up].pools[directionIndex];
-            if (!pool.sounds.empty())
+            if (!pool.variations.empty())
                 return &pool;
         }
 
@@ -201,7 +229,7 @@ PercussionSynthesiser::VariationPool* PercussionSynthesiser::findNearestPool(
         if (down >= 0)
         {
             auto& pool = layers.groups[(size_t) down].pools[directionIndex];
-            if (!pool.sounds.empty())
+            if (!pool.variations.empty())
                 return &pool;
         }
     }
@@ -209,9 +237,8 @@ PercussionSynthesiser::VariationPool* PercussionSynthesiser::findNearestPool(
     return nullptr;
 }
 
-PercussionSound* PercussionSynthesiser::chooseVariation(NoteLayers& layers,
-                                                       int preferredGroupIdx,
-                                                       SampleDirection direction) noexcept
+PercussionSynthesiser::VariationChoice PercussionSynthesiser::chooseVariation(
+    NoteLayers& layers, int preferredGroupIdx, SampleDirection direction) noexcept
 {
     auto* pool = findNearestPool(layers, preferredGroupIdx, direction);
     if (pool == nullptr && direction != SampleDirection::none)
@@ -225,20 +252,43 @@ PercussionSound* PercussionSynthesiser::chooseVariation(NoteLayers& layers,
     }
 
     if (pool == nullptr)
-        return nullptr;
+        return {};
 
-    auto& sounds = pool->sounds;
-    int choice = rng.nextInt((int) sounds.size());
-    if (sounds.size() > 1 && choice == pool->lastChoice && rng.nextDouble() < 0.65)
+    const auto& variations = pool->variations;
+    const int count = static_cast<int>(variations.size());
+    if (count == 1)
+        return { pool, 0 };
+
+    auto fewestPlays = std::numeric_limits<std::uint64_t>::max();
+    for (int i = 0; i < count; ++i)
+        if (i != pool->lastChoice)
+            fewestPlays = std::min(fewestPlays, variations[static_cast<size_t>(i)].playCount);
+
+    // Weight by the gap from the least-played eligible variation so the bias
+    // stays the same as the overall play counts grow.
+    const auto weight = [&] (int index) noexcept
     {
-        int reroll = rng.nextInt((int) sounds.size() - 1);
-        if (reroll >= pool->lastChoice)
-            ++reroll;
-        choice = reroll;
-    }
+        const auto plays = variations[static_cast<size_t>(index)].playCount;
+        return 1.0 / (1.0 + static_cast<double>(plays - fewestPlays));
+    };
 
-    pool->lastChoice = choice;
-    return sounds[(size_t) choice];
+    double totalWeight = 0.0;
+    for (int i = 0; i < count; ++i)
+        if (i != pool->lastChoice)
+            totalWeight += weight(i);
+
+    double draw = rng.nextDouble() * totalWeight;
+    int choice = -1;
+    for (int i = 0; i < count; ++i)
+    {
+        if (i == pool->lastChoice)
+            continue;
+        choice = i;
+        draw -= weight(i);
+        if (draw < 0.0)
+            break;
+    }
+    return { pool, choice };
 }
 
 void PercussionSynthesiser::rememberPlayedGroup(int midiNote, SampleDirection direction, double timeMs) noexcept
@@ -281,7 +331,7 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
         && (idleFrames >= sequenceTimeoutFrames || nowMs - lastPlayedTimeMs >= 4000.0))
         resetPlaybackSequence();
 
-    PercussionSound* selected = nullptr;
+    VariationChoice variation;
     SampleDirection direction = SampleDirection::none;
 
     const int rootNote = getGroupRootNote(midiNoteNumber);
@@ -292,11 +342,16 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
         const int groupIdx = chooseGroupForVelocity(it->second, midiVelocity);
         if (it->second.hasDirectionalSamples)
             direction = midiNoteNumber == rootNote ? SampleDirection::up : SampleDirection::down;
-        selected = chooseVariation(it->second, groupIdx, direction);
+        variation = chooseVariation(it->second, groupIdx, direction);
     }
 
-    if (selected != nullptr)
+    if (variation.pool != nullptr)
     {
+        auto& selectedVariation = variation.pool->variations[static_cast<size_t>(variation.index)];
+        const auto& variationSounds = selectedVariation.sounds;
+        const int soundIndex = variationSounds.size() == 1
+            ? 0 : rng.nextInt(static_cast<int>(variationSounds.size()));
+        auto* selected = variationSounds[static_cast<size_t>(soundIndex)];
         const auto actualDirection = selected->getDirection();
         const auto opposite = actualDirection == SampleDirection::up ? SampleDirection::down
             : (actualDirection == SampleDirection::down ? SampleDirection::up : SampleDirection::none);
@@ -315,12 +370,28 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
         if (auto* voice = findFreeVoice(selected, midiChannel, midiNoteNumber, isNoteStealingEnabled()))
         {
             if (opposite != SampleDirection::none)
+            {
+                const double tailFraction = getLoosePercent() * 0.01;
+                const double samplesPerMs = SampleEqualiser::validSampleRate(getSampleRate()) * 0.001;
+                const double incomingTransientMs = selected->getDefaultDirectionalFadeMs();
                 for (auto* activeVoice : voices)
                     if (activeVoice != voice)
                         if (auto* percussion = dynamic_cast<PercussionVoice*>(activeVoice))
                             if (percussion->isPlayingDirectionalSample(rootNote, opposite))
-                                percussion->fadeOutForOppositeSample();
+                                percussion->fadeOutForOppositeSample(incomingTransientMs, tailFraction, samplesPerMs);
+            }
+            if (direction == SampleDirection::down && midiNoteNumber != rootNote + 1)
+                if (auto* percussion = dynamic_cast<PercussionVoice*>(voice))
+                    percussion->setNextNoteAccent();
             startVoice(voice, selected, midiChannel, midiNoteNumber, velocity);
+            if (voice->isVoiceActive())
+            {
+                if (selectedVariation.playCount < std::numeric_limits<std::uint64_t>::max())
+                    ++selectedVariation.playCount;
+                variation.pool->lastChoice = variation.index;
+                if (actualDirection == SampleDirection::down)
+                    downPlayback[static_cast<size_t>(rootNote)].generation.fetch_add(1, std::memory_order_relaxed);
+            }
             rememberPlayedGroup(rootNote, direction, nowMs);
         }
         return;

@@ -56,6 +56,7 @@ public:
     double getSourceSampleRate() const noexcept { return sourceSampleRate; }
     int getMidiRootNote() const noexcept { return midiRootNote; }
     const std::vector<NoiseTriggerPoint>& getNoiseTriggerPoints() const noexcept { return noiseTriggerPoints; }
+    int getOneShotNoiseAttackIntervals(int startFrame, int endFrame, double framesPerOutputFrame) const noexcept;
     bool isOneShot() const noexcept { return !warpEnabled && (metadata == nullptr || !metadata->loop); }
     // Assigned once while the warp-cache worker builds its immutable inventory.
     void setWarpCacheIndex(int index) noexcept { warpCacheIndex = index; }
@@ -72,6 +73,7 @@ public:
     int getVariationIndex() const noexcept { return variationIndex; }
     void setDirection(SampleDirection value) noexcept { direction = value; }
     SampleDirection getDirection() const noexcept { return direction; }
+    double getDefaultDirectionalFadeMs() const noexcept { return defaultDirectionalFadeMs; }
 
     // Warp info
     bool isWarpEnabled() const noexcept { return warpEnabled; }
@@ -96,12 +98,14 @@ private:
     juce::AudioBuffer<float> data;
     Waveform waveform;
     std::vector<NoiseTriggerPoint> noiseTriggerPoints;
+    std::vector<double> oneShotNoiseTransientFrames;
 
     double sourceSampleRate = 48000.0;
     int midiRootNote = 60;
     int warpCacheIndex = -1;
     int variationIndex = 1;
     SampleDirection direction = SampleDirection::none;
+    double defaultDirectionalFadeMs = 100.0;
 
     juce::BigInteger midiNotes;
 

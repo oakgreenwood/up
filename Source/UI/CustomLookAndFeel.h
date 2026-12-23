@@ -11,7 +11,9 @@ namespace PluginUI
 {
 inline constexpr const char* rzhavSliderId = "rzhavSlider";
 inline constexpr const char* sustainSliderId = "sustainSlider";
+inline constexpr const char* transientFadeSliderId = "transientFadeSlider";
 inline constexpr const char* ottSliderId = "ottSlider";
+inline constexpr const char* shakeLooseSliderId = "shakeLooseSlider";
 inline constexpr const char* noiseModulationSliderId = "noiseModulationSlider";
 inline constexpr const char* noiseGainSliderId = "noiseGainSlider";
 inline constexpr const char* noiseSourceSelectorId = "noiseSourceSelector";

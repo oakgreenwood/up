@@ -32,7 +32,29 @@ primary note, TRACK MIDI route and target generation in one lock-free atomic.
 The audio thread reads that target once per block and owns the onset detector.
 Onsets routed through TRACK MIDI carry the target and audio lifecycle generations
 so the MIDI worker can discard hits queued before a mode change, bypass or
-device restart. AUDIO TRIGGER adds no state property or host parameter.
+device restart. The editor-session switch uses a fixed -38 dBFS threshold
+and a 70 ms guard for all instances.
+
+SHAKE compares MIDI velocities after LINK U/D and before output limiting on
+the message thread. It uses a fixed 23-point threshold and a 1200 ms minimum
+interval between accents. The last accent time belongs to the
+active session. The synth publishes a lock-free per-group counter when a D
+voice starts, which the editor checks before accenting.
+
+Stroke Travel is fixed at 20 px and Stroke Timeout is always active at 75 ms.
+LINK U/D is always active. Cursor Shake uses the former 0% Sensitivity curve
+for every instance. Restore discards older travel, timeout, accent threshold,
+sensitivity and velocity link settings.
+
+`looseTailPercent` stores the shared Loose control, clamped to 0..100% with a
+0% default. Older `loosePercent` values map from 100..230% to the equivalent
+knob position in the new range. The synth reads one lock-free atomic per
+directional note-on and uses it to interpolate each outgoing voice's fade
+between the incoming sound's transient duration and the outgoing voice's
+remaining playback length, which caps the fade.
+Each active fade keeps its scheduled duration. State restore discards the
+old lookback, U Fade and D Fade properties along with the previous SHAKE
+delay, mode, window sensitivity, path length and accent settings.
 
 `hostRecording` remains native transport metadata for existing behavior. Neither
 TRACK MIDI routing nor its missing-input alert depends on it. The prototype
@@ -72,7 +94,8 @@ expose it in their generic/configured parameter panel; there is no extra knob.
 | Parameter ID | Display name | Type/range | Default | Main use |
 | --- | --- | --- | ---: | --- |
 | `rzhavchina` | `Rzhavchina` | float `0..1` | `0` | Bit depth and sample-rate reduction in `processBlock` |
-| `sustainShorten` | `Pomyatost` | float `0..1` | `0` | Sustain/tail shortening in voices |
+| `sustainShorten` | `Pomyatost` | float `0..1` | `0` | Tail shortening and mirrored lead-ins |
+| `transientFadeMs` | `Transient Fade` | float `0..100` ms, `1` step | `0` | Lead-in duration for later transients on warp-enabled sounds |
 | `warpEnabled` | `Tempo sync (legacy)` | bool | `true` | Inert legacy host slot; warp timing is controlled per group |
 | `samplePunch` | `Punch` | float `0..1`, `0.01` step | `0` | Sample-specific transient volume boost; editor displays `0%..100%` |
 | `samplePitchSemitones` | `Pitch` | float `-12..12` semitones, `0.1` step | `0` | Sample-specific pitch offset for the selected sample group |
@@ -96,6 +119,11 @@ saves/restores it, including automation with the editor closed. Before replacing
 older state without `ottAmount`, restore inserts a zero-valued `PARAM` child so
 an already-used instance also returns to bypass instead of retaining its current
 OTT value. See [OTT playback](playback-warp-and-transients.md#global-ott).
+
+Transient Fade is appended after the ULICH Link parameter. Voices read the
+global APVTS atomic during playback. The normal state saves and restores this
+value, and older projects load it as 0 ms. Sample selection and Apply to All
+leave this control alone.
 
 ## Sample Equaliser Parameters
 
@@ -166,7 +194,9 @@ the current envelopes and filter subsequent hit events. The 80/20 strength rule
 and JSON-triggered pulses are unchanged by the simplified controls. Per-voice transient cursors and delayed
 hits are runtime-only and reset with playback. Pump's separate sharper attack
 and quadratic gain recovery use the fixed Attack and adjustable Release; their phase
-and envelope values are also runtime-only. Follow retains its exponential curve.
+and envelope values are also runtime-only. Follow uses a linear attack to the
+first playable positive transient for one-shots with a usable marker. Its
+default attack and release are exponential.
 
 `noiseAttackMs` and `noiseRiseDb` are now inert legacy host slots. Keeping their
 IDs/order preserves subsequent parameter indices and old state parsing. Their
@@ -255,10 +285,9 @@ and renaming are no-ops; selecting this program does not reset parameter values.
 
 Live Play mode, direction detection, queued hits, short generated note gates,
 transport-reset generations and the current captured MIDI take are runtime-only.
-No host parameter or saved state is added for the controls; opening a new editor
-starts SHAKE off, but the current nonempty take remains available to DRAG MIDI
-in that processor instance. Take generations, prefix metadata and note-end
-atomics are not serialized to the APVTS tree. All generated
+Opening a new editor starts SHAKE off, and the current nonempty take remains
+available to DRAG MIDI in that processor instance. Take generations, prefix
+metadata and note-end atomics are not serialized to the APVTS tree. All generated
 notes read their mapped pitch group's existing effects cache.
 The cache also retains an immutable original Arrangement beat position for each
 take. It is pinned/copied with the same snapshot as the note data, stays
@@ -341,10 +370,11 @@ groups, the editor hides the Attack/Release fields and line handles while the
 saved and automatable parameter values remain available to playback.
 
 Sample playback position is runtime-only and is not serialized. Each voice
-publishes its MIDI note, note-on order and progress through its latched trim
-region in one lock-free atomic integer. The editor reads these snapshots to
-display the newest active voice in the selected group; an empty snapshot hides
-the playhead. No sample buffers or parameter trees cross this audio-to-UI path.
+publishes its MIDI root note, source direction, note-on order and progress
+through its latched trim region in one lock-free atomic integer. The editor
+reads these snapshots to display the newest active voice matching each plot's
+group and direction. No sample buffers or parameter trees cross this
+audio-to-UI path.
 
 Punch remains stored and published as `0.0..1.0`. Its editor scales the value to
 the whole percentage `0%..100%`; typed percentages divide by 100 before the

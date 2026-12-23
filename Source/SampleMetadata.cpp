@@ -1,4 +1,5 @@
 #include "SampleMetadata.h"
+#include "SampleLibrary/SampleNameParser.h"
 #include <cmath>
 
 namespace
@@ -100,6 +101,21 @@ namespace
             {
                 jsonResName = candidate;
                 return data;
+            }
+        }
+
+        ParsedSampleName parsed;
+        if (SampleNameParser::parseSampleName(sampleStem, parsed)
+            && parsed.direction != SampleDirection::none)
+        {
+            const auto directionSuffix = parsed.direction == SampleDirection::up ? "_u" : "_d";
+            const auto sharedJsonFileName = juce::String(parsed.noteIndex) + directionSuffix
+                                          + ".transients.json";
+            jsonResName = findResourceNameForOriginalFilename(sharedJsonFileName);
+            if (jsonResName.isNotEmpty())
+            {
+                expectedJsonFileName = sharedJsonFileName;
+                return BinaryData::getNamedResource(jsonResName.toRawUTF8(), size);
             }
         }
 

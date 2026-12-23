@@ -46,8 +46,9 @@ public:
                   const SampleMetadata* punchMetadata,
                   float sustainAmount,
                   float sustainMakeupGain,
+                  double transientFadeSeconds,
                   SustainTailShaper& sustainShaper,
                   NoteStartDeclicker& declicker,
                   NoiseTriggerTracker& noiseTrigger,
-                  float* noiseHits);
+                  NoiseHit* noiseHits);
 };

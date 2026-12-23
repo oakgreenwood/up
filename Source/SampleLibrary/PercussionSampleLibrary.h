@@ -14,6 +14,7 @@ namespace PercussionSampleLibrary
         int midiNote = 0;
         bool hasDirectionalSamples = false;
         int downMidiNote = -1;
+        int accentMidiNote = -1;
     };
 
     // Constructor/message thread only; inventories names without decoding audio.

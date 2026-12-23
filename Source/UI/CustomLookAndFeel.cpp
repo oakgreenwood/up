@@ -55,7 +55,7 @@ CustomLookAndFeel::CustomLookAndFeel()
     setColour(juce::PopupMenu::textColourId, juce::Colours::black);
     setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colours::black);
     setColour(juce::PopupMenu::highlightedTextColourId, PluginUI::noisePanelBackground);
-    rotarySliders.reserve(10);
+    rotarySliders.reserve(16);
     rotarySliders.push_back(RotarySliderEntry {
         PluginUI::rzhavSliderId,
         PluginUI::RotarySliderRenderer(makeRzhavSliderConfig())
@@ -65,7 +65,15 @@ CustomLookAndFeel::CustomLookAndFeel()
         PluginUI::RotarySliderRenderer(makeSustainSliderConfig())
     });
     rotarySliders.push_back(RotarySliderEntry {
+        PluginUI::transientFadeSliderId,
+        PluginUI::RotarySliderRenderer(makeSustainSliderConfig())
+    });
+    rotarySliders.push_back(RotarySliderEntry {
         PluginUI::ottSliderId,
+        PluginUI::RotarySliderRenderer(makeSustainSliderConfig())
+    });
+    rotarySliders.push_back(RotarySliderEntry {
+        PluginUI::shakeLooseSliderId,
         PluginUI::RotarySliderRenderer(makeSustainSliderConfig())
     });
     rotarySliders.push_back(RotarySliderEntry {

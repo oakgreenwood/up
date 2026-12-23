@@ -23,29 +23,41 @@ SampleWaveformEditor::~SampleWaveformEditor()
     endDrag();
 }
 
-juce::Rectangle<float> SampleWaveformEditor::plotBounds() const
+juce::Rectangle<float> SampleWaveformEditor::plotBounds(int index) const
 {
-    return getLocalBounds().toFloat().reduced(6.0f, 1.0f)
+    auto bounds = getLocalBounds().toFloat().reduced(6.0f, 1.0f)
         .withTrimmedTop(hideEnvelopeControls ? 6.0f : 30.0f);
+    if (plotCount == 1 && plots.front().direction == SampleDirection::none)
+        return bounds;
+
+    constexpr float gap = 8.0f;
+    const float height = juce::jmax(0.0f, (bounds.getHeight() - gap * (plotCount - 1)) / plotCount);
+    return bounds.withTrimmedLeft(18.0f).withHeight(height)
+        .translated(0.0f, index * (height + gap));
 }
 
-double SampleWaveformEditor::getDurationMs() const noexcept
+double SampleWaveformEditor::WaveformPlot::durationMs() const noexcept
 {
     return waveform != nullptr && std::isfinite(waveform->sampleRate) && waveform->sampleRate > 0.0
         ? waveform->samples * 1000.0 / waveform->sampleRate : 0.0;
 }
 
-std::pair<float, float> SampleWaveformEditor::envelopeHandlePositions() const
+double SampleWaveformEditor::getDurationMs() const noexcept
 {
-    const auto bounds = plotBounds();
-    const double duration = getDurationMs() * 0.001;
+    return plots.front().durationMs();
+}
+
+std::pair<float, float> SampleWaveformEditor::envelopeHandlePositions(
+    const WaveformPlot& plot, juce::Rectangle<float> bounds) const
+{
+    const double duration = plot.durationMs() * 0.001;
     const auto envelope = SampleEnvelope::resolve(
-        (displayedEnd - displayedStart) * duration,
+        (plot.end - plot.start) * duration,
         displayedAttackMs * 0.001, displayedReleaseMs * 0.001);
     const double attack = duration > 0.0 ? envelope.attack / duration : 0.0;
     const double release = duration > 0.0 ? envelope.release / duration : 0.0;
-    return { bounds.getX() + static_cast<float>(displayedStart + attack) * bounds.getWidth(),
-             bounds.getX() + static_cast<float>(displayedEnd - release) * bounds.getWidth() };
+    return { bounds.getX() + static_cast<float>(plot.start + attack) * bounds.getWidth(),
+             bounds.getX() + static_cast<float>(plot.end - release) * bounds.getWidth() };
 }
 
 void SampleWaveformEditor::refresh()
@@ -56,7 +68,17 @@ void SampleWaveformEditor::refresh()
     {
         endDrag();
         displayedGroup = group;
-        waveform = processor.getSampleWaveform(group);
+        plots = {};
+        plotCount = 1;
+        if (const auto* reference = processor.getRepresentativeSampleSound(group))
+        {
+            plots.front() = { &reference->getWaveform(), reference->getDirection() };
+            for (const auto direction : { SampleDirection::up, SampleDirection::down })
+                if (direction != reference->getDirection())
+                    if (const auto* sound = processor.getRepresentativeSampleSound(group, direction))
+                        plots[(size_t) plotCount++] = { &sound->getWaveform(), direction };
+        }
+        const auto* waveform = plots.front().waveform;
         originalBpm = processor.getSampleGroupOriginalBpm(group);
         transientFrames.clear();
         const auto* metadata = processor.getSampleMetadata(group);
@@ -74,38 +96,45 @@ void SampleWaveformEditor::refresh()
     }
     const bool hideEnvelope = processor.isSampleGroupWarpMarked(group);
 
-    const int length = waveform != nullptr ? waveform->samples : 0;
-    float start = 0.0f, end = 1.0f;
-    if (length > 0)
+    const float rawStart = juce::jlimit(0.0f, 1.0f, processor.getSampleSpecificParameterValue(
+        PluginParameters::sampleStartId, 0.0f));
+    const float rawEnd = juce::jlimit(0.0f, 1.0f, processor.getSampleSpecificParameterValue(
+        PluginParameters::sampleEndId, 1.0f));
+    const float removedSeconds = (1.0f - rawEnd) * static_cast<float>(getDurationMs() * 0.001);
+    bool plotsChanged = false;
+    for (int i = 0; i < plotCount; ++i)
     {
-        const auto rawStart = processor.getSampleSpecificParameterValue(
-            PluginParameters::sampleStartId, 0.0f);
-        const auto rawEnd = processor.getSampleSpecificParameterValue(
-            PluginParameters::sampleEndId, 1.0f);
+        auto& plot = plots[(size_t) i];
+        const auto* waveform = plot.waveform;
+        if (waveform == nullptr || waveform->samples <= 0)
+            continue;
+
+        const int length = waveform->samples;
         const int first = juce::jlimit(0, length - 1,
-            static_cast<int>(std::floor(juce::jlimit(0.0, 1.0,
-                static_cast<double>(rawStart)) * length)));
-        const double removed = (1.0 - juce::jlimit(0.0, 1.0,
-            static_cast<double>(rawEnd))) * length;
-        const int last = juce::jmax(first + 1, length - static_cast<int>(std::ceil(removed)));
-        start = static_cast<float>(first) / length;
-        end = static_cast<float>(last) / length;
+            static_cast<int>(std::floor(static_cast<double>(rawStart) * length)));
+        const double removed = i == 0 ? (1.0 - rawEnd) * length
+            : static_cast<double>(removedSeconds) * waveform->sampleRate;
+        const int last = juce::jmax(first + 1, length - static_cast<int>(
+            juce::jlimit(0.0, static_cast<double>(length), std::ceil(removed))));
+        const float start = static_cast<float>(first) / length;
+        const float end = static_cast<float>(last) / length;
+        const float progress = processor.getSamplePlayheadProgress(group, plot.direction);
+        const float playhead = progress >= 0.0f ? start + progress * (end - start) : -1.0f;
+        plotsChanged |= start != plot.start || end != plot.end || playhead != plot.playhead;
+        plot.start = start;
+        plot.end = end;
+        plot.playhead = playhead;
     }
     const float attack = processor.getSampleSpecificParameterValue(
         PluginParameters::sampleAttackMsId, PluginParameters::sampleAttackMsDefault);
     const float release = processor.getSampleSpecificParameterValue(
         PluginParameters::sampleReleaseMsId, PluginParameters::sampleReleaseMsDefault);
-    const float progress = length > 0 ? processor.getSamplePlayheadProgress(group) : -1.0f;
-    const float playhead = progress >= 0.0f ? start + progress * (end - start) : -1.0f;
-    if (groupChanged || start != displayedStart || end != displayedEnd
+    if (groupChanged || plotsChanged
         || attack != displayedAttackMs || release != displayedReleaseMs
-        || playhead != displayedPlayhead || hideEnvelope != hideEnvelopeControls)
+        || hideEnvelope != hideEnvelopeControls)
     {
-        displayedStart = start;
-        displayedEnd = end;
         displayedAttackMs = attack;
         displayedReleaseMs = release;
-        displayedPlayhead = playhead;
         hideEnvelopeControls = hideEnvelope;
         repaint();
     }
@@ -123,6 +152,7 @@ void SampleWaveformEditor::setBeatSnapTarget(BeatSnapTarget target)
 
 double SampleWaveformEditor::gridStepFrames() const noexcept
 {
+    const auto* waveform = plots.front().waveform;
     if (waveform == nullptr || !std::isfinite(waveform->sampleRate)
         || waveform->sampleRate <= 0.0 || !std::isfinite(originalBpm)
         || originalBpm <= 0.0)
@@ -138,7 +168,7 @@ double SampleWaveformEditor::gridStepFrames() const noexcept
 int SampleWaveformEditor::nearestSnapFrame(double targetFrame, int otherFrame,
                                            bool movingStart) const noexcept
 {
-    const int length = waveform->samples;
+    const int length = plots.front().waveform->samples;
     int nearest = movingStart ? (otherFrame > 0 ? 0 : -1)
                               : (otherFrame < length ? length : -1);
     const auto consider = [&] (int frame)
@@ -173,20 +203,21 @@ int SampleWaveformEditor::nearestSnapFrame(double targetFrame, int otherFrame,
     return nearest;
 }
 
-void SampleWaveformEditor::paint(juce::Graphics& g)
+void SampleWaveformEditor::paintPlot(juce::Graphics& g, const WaveformPlot& plot,
+                                    juce::Rectangle<float> bounds) const
 {
-    const auto bounds = plotBounds();
     if (bounds.isEmpty())
         return;
 
-    const float startX = bounds.getX() + displayedStart * bounds.getWidth();
-    const float endX = bounds.getX() + displayedEnd * bounds.getWidth();
-    const auto [attackX, releaseX] = envelopeHandlePositions();
+    const auto* waveform = plot.waveform;
+    const float startX = bounds.getX() + plot.start * bounds.getWidth();
+    const float endX = bounds.getX() + plot.end * bounds.getWidth();
     g.setColour(juce::Colours::black.withAlpha(0.20f));
     g.fillRect(bounds.withRight(startX));
     g.fillRect(bounds.withLeft(endX));
     if (!hideEnvelopeControls)
     {
+        const auto [attackX, releaseX] = envelopeHandlePositions(plot, bounds);
         juce::Path attackShade, releaseShade;
         attackShade.addTriangle(startX, bounds.getY(), attackX, bounds.getY(), startX, bounds.getBottom());
         releaseShade.addTriangle(releaseX, bounds.getY(), endX, bounds.getY(), endX, bounds.getBottom());
@@ -223,14 +254,37 @@ void SampleWaveformEditor::paint(juce::Graphics& g)
         }
     }
 
-    if (displayedPlayhead >= displayedStart && displayedPlayhead < displayedEnd)
+    if (plot.playhead >= plot.start && plot.playhead < plot.end)
     {
-        const float x = bounds.getX() + displayedPlayhead * bounds.getWidth();
+        const float x = bounds.getX() + plot.playhead * bounds.getWidth();
         g.setColour(juce::Colour(0xffcdd0c3));
         g.drawVerticalLine(juce::roundToInt(x), bounds.getY() + 1.0f, bounds.getBottom() - 1.0f);
         g.setColour(juce::Colours::black);
     }
     g.drawRect(bounds, 1.5f);
+    if (plot.direction != SampleDirection::none)
+    {
+        g.setFont(14.0f);
+        g.drawText(plot.direction == SampleDirection::up ? "U" : "D",
+                   juce::Rectangle<float>(bounds.getX() - 20.0f, bounds.getY(),
+                                          14.0f, bounds.getHeight()),
+                   juce::Justification::centred, false);
+    }
+}
+
+void SampleWaveformEditor::paint(juce::Graphics& g)
+{
+    for (int i = 0; i < plotCount; ++i)
+        paintPlot(g, plots[(size_t) i], plotBounds(i));
+
+    const auto bounds = plotBounds();
+    if (bounds.isEmpty())
+        return;
+
+    const auto& reference = plots.front();
+    const auto* waveform = reference.waveform;
+    const float startX = bounds.getX() + reference.start * bounds.getWidth();
+    const float endX = bounds.getX() + reference.end * bounds.getWidth();
     if (beatSnapTarget != BeatSnapTarget::off && hideEnvelopeControls
         && waveform != nullptr && waveform->samples > 0)
     {
@@ -260,6 +314,7 @@ void SampleWaveformEditor::paint(juce::Graphics& g)
     }
     if (!hideEnvelopeControls)
     {
+        const auto [attackX, releaseX] = envelopeHandlePositions(reference, bounds);
         g.setColour(juce::Colours::black.withAlpha(0.35f));
         g.drawLine(startX, bounds.getBottom(), attackX, bounds.getY(), 0.75f);
         g.drawLine(releaseX, bounds.getY(), endX, bounds.getBottom(), 0.75f);
@@ -283,15 +338,17 @@ void SampleWaveformEditor::mouseDown(const juce::MouseEvent& event)
 
     refresh();
     endDrag();
-    if (waveform == nullptr || waveform->samples <= 0 || plotBounds().isEmpty())
+    const auto& reference = plots.front();
+    const auto bounds = plotBounds();
+    if (reference.waveform == nullptr || reference.waveform->samples <= 0 || bounds.isEmpty()
+        || event.position.y > bounds.getBottom())
         return;
 
-    const auto bounds = plotBounds();
     if (event.position.y < bounds.getY())
     {
         if (hideEnvelopeControls)
             return;
-        const auto [attackX, releaseX] = envelopeHandlePositions();
+        const auto [attackX, releaseX] = envelopeHandlePositions(reference, bounds);
         const bool attackHandle = std::abs(event.position.x - attackX)
             < std::abs(event.position.x - releaseX)
             || (attackX == releaseX && event.position.x <= attackX);
@@ -306,8 +363,8 @@ void SampleWaveformEditor::mouseDown(const juce::MouseEvent& event)
         }
         return;
     }
-    const float startX = bounds.getX() + displayedStart * bounds.getWidth();
-    const float endX = bounds.getX() + displayedEnd * bounds.getWidth();
+    const float startX = bounds.getX() + reference.start * bounds.getWidth();
+    const float endX = bounds.getX() + reference.end * bounds.getWidth();
     const bool startHandle = event.position.x <= (startX + endX) * 0.5f;
     const float handleX = startHandle ? startX : endX;
     draggedParameter = startHandle ? startParameter : endParameter;
@@ -320,6 +377,8 @@ void SampleWaveformEditor::mouseDown(const juce::MouseEvent& event)
 void SampleWaveformEditor::mouseDrag(const juce::MouseEvent& event)
 {
     refresh();
+    const auto& reference = plots.front();
+    const auto* waveform = reference.waveform;
     if (draggedParameter == nullptr || waveform == nullptr || waveform->samples <= 0)
         return;
 
@@ -332,16 +391,16 @@ void SampleWaveformEditor::mouseDrag(const juce::MouseEvent& event)
     {
         const float duration = static_cast<float>(getDurationMs());
         const float distance = draggedParameter == attackParameter
-            ? position - displayedStart : displayedEnd - position;
+            ? position - reference.start : reference.end - position;
         value = std::round(juce::jlimit(0.0f,
             juce::jmin(PluginParameters::sampleEnvelopeMsMaximum,
-                        (displayedEnd - displayedStart) * duration), distance * duration));
+                        (reference.end - reference.start) * duration), distance * duration));
     }
     else if (beatSnapTarget != BeatSnapTarget::off && hideEnvelopeControls)
     {
         const bool movingStart = draggedParameter == startParameter;
         const int otherFrame = static_cast<int>(std::round(static_cast<double>(
-            movingStart ? displayedEnd : displayedStart) * waveform->samples));
+            movingStart ? reference.end : reference.start) * waveform->samples));
         const int nearestFrame = nearestSnapFrame(
             static_cast<double>(position) * waveform->samples, otherFrame, movingStart);
         // Host automation may have left the opposite handle at an invalid edge.
@@ -355,8 +414,8 @@ void SampleWaveformEditor::mouseDrag(const juce::MouseEvent& event)
     }
     else
         value = draggedParameter == startParameter
-            ? juce::jlimit(0.0f, juce::jmax(0.0f, displayedEnd - gap), position)
-            : juce::jlimit(juce::jmin(1.0f, displayedStart + gap), 1.0f, position);
+            ? juce::jlimit(0.0f, juce::jmax(0.0f, reference.end - gap), position)
+            : juce::jlimit(juce::jmin(1.0f, reference.start + gap), 1.0f, position);
     draggedParameter->setValueNotifyingHost(draggedParameter->convertTo0to1(value));
     refresh();
 }

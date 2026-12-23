@@ -14,7 +14,7 @@ public:
             ? sampleRate : 44100.0;
         peakFrames = static_cast<int>(std::round(rate * 0.005));
         rearmFrames = static_cast<int>(std::round(rate * 0.012));
-        minimumHitIntervalFrames = static_cast<int>(std::ceil(rate * 0.060));
+        minimumHitIntervalFrames = static_cast<int>(std::ceil(rate * 70.0 / 1000.0));
         retriggerWindowStart = static_cast<int>(std::ceil(rate * 0.210));
         retriggerWindowEnd = static_cast<int>(std::floor(rate * 0.260));
         attackEnvelopeCoefficient = static_cast<float>(-std::expm1(-1.0 / (rate * 0.001)));
@@ -42,9 +42,9 @@ public:
     // Positive values are MIDI velocities. A suppressed retrigger returns -1.
     int process(float level) noexcept
     {
-        constexpr float threshold = 0.017782794f; // -35 dBFS
+        constexpr float peakThreshold = 0.012589254f; // -38 dBFS
         constexpr float maximum = 0.56234133f;    // -5 dBFS
-        constexpr float rearmLevel = 0.012589254f; // -38 dBFS
+        constexpr float rearmLevel = 0.008912509f; // -41 dBFS
         constexpr float retriggerPeakRatio = 0.63095734f; // -4 dB relative to the last hit
         constexpr float inverseAttackRatio = 1.0f / 3.0f;
 
@@ -69,7 +69,7 @@ public:
                 stage = Stage::waiting;
                 return 0;
             }
-            if (level < threshold || attackEnvelope < threshold
+            if (level < peakThreshold || attackEnvelope < peakThreshold
                 || attackEnvelope * inverseAttackRatio < previousLocalEnvelope)
                 return 0;
             stage = Stage::waiting;
@@ -77,7 +77,7 @@ public:
 
         if (stage == Stage::waiting)
         {
-            if (level < threshold)
+            if (level < peakThreshold)
                 return 0;
             stage = Stage::measuring;
             frames = 0;
@@ -112,7 +112,7 @@ private:
     Stage stage = Stage::waiting;
     int peakFrames = 221;
     int rearmFrames = 529;
-    int minimumHitIntervalFrames = 2646;
+    int minimumHitIntervalFrames = 3087;
     int retriggerWindowStart = 9261;
     int retriggerWindowEnd = 11466;
     int holdoffFramesRemaining = 0;

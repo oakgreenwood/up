@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -23,6 +24,8 @@
 #include "Tempo/HostTempoTracker.h"
 #include "Tempo/HostRecordingCallbackReceiver.h"
 #include "Warp/WarpCachePrewarmer.h"
+
+class PercussionVoice;
 
 //==============================================================================
 class AudioPluginAudioProcessor final : public juce::AudioProcessor,
@@ -62,6 +65,7 @@ public:
     double getTailLengthSeconds() const override;
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<float>* sustainShortenParam = nullptr;
+    std::atomic<float>* transientFadeParam = nullptr;
     std::atomic<float>* rzhavParam = nullptr;
 
     //==============================================================================
@@ -76,10 +80,13 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     const std::vector<PercussionSampleLibrary::SampleGroupInfo>& getSampleGroups() const noexcept;
+    const PercussionSound* getRepresentativeSampleSound(
+        int groupIndex, SampleDirection direction = SampleDirection::none) const noexcept;
     const PercussionSound::Waveform* getSampleWaveform(int groupIndex) const noexcept;
     // Message-thread view of immutable, processor-owned source metadata.
     const SampleMetadata* getSampleMetadata(int groupIndex) const noexcept;
-    float getSamplePlayheadProgress(int groupIndex) const noexcept;
+    float getSamplePlayheadProgress(
+        int groupIndex, std::optional<SampleDirection> direction = std::nullopt) const noexcept;
     bool isSampleGroupWarpEnabled(int groupIndex) const noexcept;
     bool isSampleGroupWarpMarked(int groupIndex) const noexcept;
     double getSampleGroupOriginalBpm(int groupIndex) const noexcept;
@@ -96,9 +103,13 @@ public:
             ? incomingNoteOnGenerations[static_cast<size_t>(note)].load(std::memory_order_relaxed) : 0;
     }
     bool isSampleGroupDirectional(int groupIndex) const noexcept;
+    uint32_t getDownPlaybackGeneration(int rootNote) const noexcept
+    { return sampler.getDownPlaybackGeneration(rootNote); }
+    juce::Range<int> getVelocityGroupRange(int rootNote, int groupIndex) const noexcept
+    { return sampler.getVelocityGroupRange(rootNote, groupIndex); }
     // Message-thread-only live-play control.
-    void setLivePlayNotes(int primaryNote, int alternateNote = -1) noexcept
-    { shakeMidi.setTarget(primaryNote, alternateNote); }
+    void setLivePlayNotes(int primaryNote, int alternateNote = -1, int accentNote = -1) noexcept
+    { shakeMidi.setTarget(primaryNote, alternateNote, accentNote); }
     void setInputControlTarget(int note, bool trackMidi = false) noexcept;
     struct InputControlMidiTarget
     {
@@ -151,8 +162,12 @@ public:
                 callback(hit.velocity);
         }
     }
-    bool triggerLivePlay(int velocity, bool alternate) noexcept { return shakeMidi.trigger(velocity, alternate); }
+    bool triggerLivePlay(int velocity, size_t noteIndex) noexcept { return shakeMidi.trigger(velocity, noteIndex); }
+    bool auditionSample(int note) noexcept
+    { return !isPlaybackBypassed() && padAudition.triggerNote(note, 100); }
     uint32_t getShakeResetGeneration() const noexcept { return shakeMidi.getResetGeneration(); }
+    int getLoosePercent() const noexcept { return sampler.getLoosePercent(); }
+    void setLoosePercent(int amount);
     // TRACK MIDI: 0 = internal SHAKE, 1 = ULICHPERC MIDI / returned DAW input.
     int getVirtualMidiInput() const noexcept { return virtualMidiInput.load(std::memory_order_relaxed); }
     void setVirtualMidiInput(int input);
@@ -206,7 +221,6 @@ private:
     void traceInputControl(InputControlTraceEvent::Kind, int position, int note, int velocity,
                            int channel, bool trackMidi, float peak = 0.0f) noexcept;
 #endif
-    const PercussionSound* getRepresentativeSampleSound(int groupIndex) const noexcept;
     void addPercussionVoices();
     void updateVoiceSharedState();
     void refreshFormantBypassTarget() noexcept;
@@ -240,10 +254,13 @@ private:
     std::atomic<uint64_t> samplePlayheadSequenceCounter { 0 };
     std::atomic<bool> samplePlaybackBypassed { false };
     PercussionSynthesiser sampler;
+    // Voices are owned by the sampler and remain fixed until processor teardown.
+    std::array<PercussionVoice*, 8> playheadVoices {};
     MidiNoteActivityState midiNoteActivity;
     static_assert(std::atomic<uint32_t>::is_always_lock_free);
     std::array<std::atomic<uint32_t>, 128> incomingNoteOnGenerations;
     ShakeMidiState shakeMidi;
+    ShakeMidiState padAudition { 16 };
     ShakeMidiTake shakeMidiTake;
     InputTrigger inputTrigger;
     uint64_t observedInputControlTarget = 0;

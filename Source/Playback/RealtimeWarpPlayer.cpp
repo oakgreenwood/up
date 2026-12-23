@@ -129,11 +129,12 @@ RealtimeWarpPlayer::Result RealtimeWarpPlayer::render(juce::AudioBuffer<float>& 
                                                        const SampleMetadata* punchMetadata,
                                                        float sustainAmount,
                                                        float sustainMakeupGain,
+                                                       double transientFadeSeconds,
                                                        double pitchScaleMultiplier,
                                                        SustainTailShaper& sustainShaper,
                                                        NoteStartDeclicker& declicker,
                                                        NoiseTriggerTracker& noiseTrigger,
-                                                       float* noiseHits)
+                                                       NoiseHit* noiseHits)
 {
     Result result;
 
@@ -186,6 +187,15 @@ RealtimeWarpPlayer::Result RealtimeWarpPlayer::render(juce::AudioBuffer<float>& 
     double trimFadeSec = juce::jmin(0.002, 0.5 * (regionEndSec - regionStartSec));
     auto envelope = SampleEnvelope::resolve(regionEndSec - regionStartSec,
                                             attackSeconds, releaseSeconds);
+    const auto prepareSustainRegion = [&]() noexcept
+    {
+        sustainShaper.prepareRegion(sustainAmount,
+                                    transientFadeSeconds / juce::jmax(1e-9, currentTimeRatio),
+                                    regionStartSec, regionEndSec,
+                                    loopWhileHeld ? nextRegionStart / safeSourceRate : 0.0,
+                                    loopWhileHeld ? nextRegionEnd / safeSourceRate : 0.0);
+    };
+    prepareSustainRegion();
     const auto refreshLoopBounds = [&]() noexcept
     {
         boundedEnd = juce::jlimit(1, sourceNumSamples, regionEnd);
@@ -195,6 +205,7 @@ RealtimeWarpPlayer::Result RealtimeWarpPlayer::render(juce::AudioBuffer<float>& 
         trimFadeSec = juce::jmin(0.002, 0.5 * (regionEndSec - regionStartSec));
         envelope = SampleEnvelope::resolve(regionEndSec - regionStartSec,
                                            attackSeconds, releaseSeconds);
+        prepareSustainRegion();
     };
     const auto getTrimGain = [&]() noexcept
     {
@@ -326,7 +337,7 @@ RealtimeWarpPlayer::Result RealtimeWarpPlayer::render(juce::AudioBuffer<float>& 
 
             if (doSustainShorten)
             {
-                const float sustainGain = sustainShaper.getGain(outputTimeSec, sustainAmount);
+                const float sustainGain = sustainShaper.getGain(outputTimeSec);
                 sampleL *= sustainGain;
                 sampleR *= sustainGain;
             }
@@ -408,5 +419,5 @@ void RealtimeWarpPlayer::resetForLoop(double activeSourceSampleRate,
     sourcePosition = regionStart;
     ended = false;
     outputTimeSec = regionStart / juce::jmax(1.0, activeSourceSampleRate);
-    sustainShaper.resetPosition();
+    sustainShaper.wrapLoop();
 }

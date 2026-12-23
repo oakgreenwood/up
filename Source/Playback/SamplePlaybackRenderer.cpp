@@ -19,10 +19,11 @@ SamplePlaybackRenderer::Result SamplePlaybackRenderer::render(juce::AudioBuffer<
                                                               const SampleMetadata* punchMetadata,
                                                               float sustainAmount,
                                                               float sustainMakeupGain,
+                                                              double transientFadeSeconds,
                                                               SustainTailShaper& sustainShaper,
                                                               NoteStartDeclicker& declicker,
                                                               NoiseTriggerTracker& noiseTrigger,
-                                                              float* noiseHits)
+                                                              NoiseHit* noiseHits)
 {
     Result result;
 
@@ -57,6 +58,18 @@ SamplePlaybackRenderer::Result SamplePlaybackRenderer::render(juce::AudioBuffer<
     const double sourceFramesPerOutputSample = juce::jmax(1e-9, state.pitchRatio);
     const double originalFramesPerSecond = activeSourceSampleRate
         * (state.usingWarpCache ? juce::jmax(1e-9, state.currentTimeRatio) : 1.0);
+    const double fadeSourceSeconds = transientFadeSeconds
+        * (sourceFramesPerOutputSample / originalFramesPerSecond) * outputSampleRate;
+    const auto prepareSustainRegion = [&]() noexcept
+    {
+        const int nextStart = juce::jlimit(0, sourceNumSamples - 1, state.nextRegionStart);
+        const int nextEnd = juce::jlimit(nextStart + 1, sourceNumSamples, state.nextRegionEnd);
+        sustainShaper.prepareRegion(sustainAmount, fadeSourceSeconds,
+                                    regionStart / originalFramesPerSecond, regionEnd / originalFramesPerSecond,
+                                    loopWhileHeld ? nextStart / originalFramesPerSecond : 0.0,
+                                    loopWhileHeld ? nextEnd / originalFramesPerSecond : 0.0);
+    };
+    prepareSustainRegion();
     auto envelope = SampleEnvelope::resolve(
         (regionEnd - regionStart) / originalFramesPerSecond,
         state.attackSeconds, state.releaseSeconds);
@@ -117,7 +130,8 @@ SamplePlaybackRenderer::Result SamplePlaybackRenderer::render(juce::AudioBuffer<
             state.sourceSamplePosition = juce::jmin(wrapped,
                 std::nextafter((double) regionEnd, (double) regionStart));
             result.wrapped = true;
-            sustainShaper.resetPosition();
+            sustainShaper.wrapLoop();
+            prepareSustainRegion();
             noiseTrigger.restartLoop();
             return false;
         }
@@ -180,7 +194,7 @@ SamplePlaybackRenderer::Result SamplePlaybackRenderer::render(juce::AudioBuffer<
 
                 if (doSustainShorten)
                 {
-                    const float sustainGain = sustainShaper.getGain(timeSec, sustainAmount);
+                    const float sustainGain = sustainShaper.getGain(timeSec);
                     sampleL *= sustainGain;
                     sampleR *= sustainGain;
                 }
@@ -256,7 +270,7 @@ SamplePlaybackRenderer::Result SamplePlaybackRenderer::render(juce::AudioBuffer<
 
             if (doSustainShorten)
             {
-                const float sustainGain = sustainShaper.getGain(timeSec, sustainAmount);
+                const float sustainGain = sustainShaper.getGain(timeSec);
                 sampleL *= sustainGain;
                 sampleR *= sustainGain;
             }

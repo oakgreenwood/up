@@ -2,6 +2,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +21,16 @@ public:
     // Voice storage is fixed while rendering. Call from audio or stopped preparation.
     bool hasActiveVoices() const noexcept;
 
+    static constexpr int minimumLoosePercent = 0;
+    static constexpr int defaultLoosePercent = minimumLoosePercent;
+    static constexpr int maximumLoosePercent = 100;
+    int getLoosePercent() const noexcept { return loosePercent.load(std::memory_order_relaxed); }
+    bool setLoosePercent(int amount) noexcept;
+
+    uint32_t getDownPlaybackGeneration(int rootNote) const noexcept;
+    // The layer ranges are fixed after sample loading.
+    juce::Range<int> getVelocityGroupRange(int rootNote, int groupIndex) const noexcept;
+
     void clearLayerMappings();
     // Audio-thread state; lifecycle callers must have rendering stopped.
     void resetPlaybackSequence() noexcept;
@@ -31,15 +42,19 @@ public:
                               SampleDirection direction = SampleDirection::none);
 
     void finalizeLayerMappings();
-    void registerDirectionalNotePair(int root) noexcept
+    void registerDirectionalNotePair(int root, int accentNote = -1) noexcept
     {
         if (root >= 0 && root < 127)
-            downNoteRoots[static_cast<size_t>(root + 1)] = root;
+        {
+            directionalNoteRoots[static_cast<size_t>(root + 1)] = root;
+            if (accentNote >= 0 && accentNote < 128)
+                directionalNoteRoots[static_cast<size_t>(accentNote)] = root;
+        }
     }
     int getGroupRootNote(int note) const noexcept
     {
-        return note >= 0 && note < 128 && downNoteRoots[static_cast<size_t>(note)] >= 0
-            ? downNoteRoots[static_cast<size_t>(note)] : note;
+        return note >= 0 && note < 128 && directionalNoteRoots[static_cast<size_t>(note)] >= 0
+            ? directionalNoteRoots[static_cast<size_t>(note)] : note;
     }
 
     void noteOn(int midiChannel,
@@ -58,10 +73,23 @@ private:
         SampleDirection direction = SampleDirection::none;
     };
 
+    struct Variation
+    {
+        int number;
+        std::vector<PercussionSound*> sounds;
+        std::uint64_t playCount = 0;
+    };
+
     struct VariationPool
     {
-        std::vector<PercussionSound*> sounds;
+        std::vector<Variation> variations;
         int lastChoice = -1;
+    };
+
+    struct VariationChoice
+    {
+        VariationPool* pool = nullptr;
+        int index = -1;
     };
 
     struct VelocityGroup
@@ -84,18 +112,23 @@ private:
     static VariationPool* findNearestPool(NoteLayers& layers,
                                          int preferredGroupIdx,
                                          SampleDirection direction) noexcept;
-    PercussionSound* chooseVariation(NoteLayers& layers,
+    VariationChoice chooseVariation(NoteLayers& layers,
                                     int preferredGroupIdx,
                                     SampleDirection direction) noexcept;
     void rememberPlayedGroup(int midiNote, SampleDirection direction, double timeMs) noexcept;
 
     std::unordered_map<int, std::vector<RegisteredSound>> registeredByMidiNote;
     std::unordered_map<int, NoteLayers> noteLayers;
+    static_assert(std::atomic<int>::is_always_lock_free);
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    struct DownPlaybackState { std::atomic<uint32_t> generation { 0 }; };
+    std::array<DownPlaybackState, 128> downPlayback {};
+    std::atomic<int> loosePercent { defaultLoosePercent };
     int lastPlayedMidiNote = -1;
     SampleDirection nextDirection = SampleDirection::up;
     uint64_t idleFrames = 0;
     uint64_t sequenceTimeoutFrames = 176400; // Four seconds at 44.1 kHz, updated on reset.
     double lastPlayedTimeMs = 0.0;
     juce::Random rng;
-    std::array<int, 128> downNoteRoots = [] { std::array<int, 128> notes {}; notes.fill(-1); return notes; }();
+    std::array<int, 128> directionalNoteRoots = [] { std::array<int, 128> notes {}; notes.fill(-1); return notes; }();
 };

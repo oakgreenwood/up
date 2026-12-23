@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include "../Parameters/PluginParameters.h"
+#include "../Playback/NoiseTrigger.h"
 
 // Audio-thread-only hit capture and envelope. Voices contribute latency-aligned
 // onset strengths; no cross-thread buffer handoff is needed.
@@ -75,16 +76,21 @@ public:
         std::fill_n(values.begin(), count, 0.0f);
     }
 
-    void addHit(int note, int position, float strength) noexcept
+    void addHit(int note, int position, NoiseHit hit) noexcept
     {
         const int frame = position - offset;
         if ((triggerNote >= 0 && note != triggerNote) || frame < 0 || frame >= count)
             return;
-        if (!std::isfinite(strength) || strength <= 0.0f)
+        if (!std::isfinite(hit.strength) || hit.strength <= 0.0f)
             return;
-        auto& value = values[static_cast<size_t>(frame)];
+        const auto index = static_cast<size_t>(frame);
+        const float strength = juce::jmin(1.0f, hit.strength);
         // Simultaneous voices share one pulse without adding an extra boost.
-        value = juce::jmax(value, juce::jlimit(0.0f, 1.0f, strength));
+        if (strength > values[index])
+        {
+            values[index] = strength;
+            followAttackIntervals[index] = hit.followAttackIntervals;
+        }
     }
 
     const float* finishBlock() noexcept
@@ -94,22 +100,18 @@ public:
 
         for (int i = 0; i < count; ++i)
         {
-            const double hit = values[static_cast<size_t>(i)];
+            const auto index = static_cast<size_t>(i);
+            const double hit = values[index];
+            advanceFollow(hit, hit > 0.0 ? followAttackIntervals[index] : -1);
             if (hit > 0.0)
             {
-                // Retrigger from the current envelope, never reset it to zero.
-                // A quieter overlapping hit must not pull an attack downward.
-                hitTarget = juce::jmax(hit, levelEnvelope,
-                    attackRemaining > 0 ? hitTarget : 0.0);
                 pumpTarget = juce::jmax(hit, pumpLevelEnvelope,
-                    attackRemaining > 0 ? pumpTarget : 0.0);
-                attackRemaining = attackSamples;
+                    pumpAttackRemaining > 0 ? pumpTarget : 0.0);
+                pumpAttackRemaining = attackSamples;
             }
-            const bool attacking = attackRemaining > 0;
-            follow(levelEnvelope, attacking ? hitTarget : 0.0);
-            advancePump(attacking);
-            if (attacking)
-                --attackRemaining;
+            advancePump(pumpAttackRemaining > 0);
+            if (pumpAttackRemaining > 0)
+                --pumpAttackRemaining;
             const float depth = amount.getNextValue();
             const double rawDepth = juce::jlimit(0.0, 1.0, std::abs(static_cast<double>(depth)));
             if (rawDepth != lastRawDepth)
@@ -133,7 +135,7 @@ public:
             const double triggeredPeak = 1.0 + (riseGain - 1.0) * followBoostShape;
             const double envelope = depth < 0.0f
                 ? pumpLevelEnvelope + mix * (pumpActivityEnvelope - pumpLevelEnvelope) : levelEnvelope;
-            values[static_cast<size_t>(i)] = static_cast<float>(juce::jlimit(
+            values[index] = static_cast<float>(juce::jlimit(
                 0.0, depth < 0.0f ? 1.0 : riseGain, depth < 0.0f
                     ? 1.0 - mix * envelope
                     : baseGain + (triggeredPeak - baseGain) * envelope));
@@ -152,8 +154,43 @@ private:
         pumpLevelEnvelope = pumpActivityEnvelope = 0.0;
         pumpReleaseStartLevel = pumpReleaseStartActivity = pumpTarget = 0.0;
         pumpReleasePhase = 1.0;
-        attackRemaining = 0;
+        pumpAttackRemaining = followAttackRemaining = 0;
+        followAttackStep = -1.0;
         hitTarget = 0.0;
+    }
+
+    void advanceFollow(double hit, int intervals) noexcept
+    {
+        if (hit > 0.0)
+        {
+            // Retrigger from the current level and retain any stronger target
+            // already being approached.
+            hitTarget = juce::jmax(hit, levelEnvelope,
+                followAttackRemaining > 0 ? hitTarget : 0.0);
+            followAttackRemaining = intervals >= 0 ? intervals : attackSamples;
+            followAttackStep = intervals > 0 ? (hitTarget - levelEnvelope) / intervals : -1.0;
+            if (intervals >= 0)
+            {
+                // The hit frame is the start of the ramp. If the transient
+                // coincides with that frame, reach the target immediately.
+                if (intervals == 0)
+                    levelEnvelope = hitTarget;
+                return;
+            }
+        }
+
+        if (followAttackRemaining <= 0)
+        {
+            follow(levelEnvelope, 0.0);
+            return;
+        }
+
+        --followAttackRemaining;
+        if (followAttackStep < 0.0)
+            follow(levelEnvelope, hitTarget);
+        else
+            levelEnvelope = followAttackRemaining == 0
+                ? hitTarget : juce::jmin(hitTarget, levelEnvelope + followAttackStep);
     }
 
     void advancePump(bool attacking) noexcept
@@ -204,19 +241,20 @@ private:
     }
 
     std::array<float, capacity> values {};
+    std::array<int, capacity> followAttackIntervals {};
     juce::SmoothedValue<float> amount;
     juce::SmoothedValue<double> followRise;
     double riseGainTarget = 1.0, lastFollowDepth = -1.0, followBoostShape = 0.0;
     double lastRawDepth = -1.0, curvedDepth = 0.0;
     float lastRiseDb = -1.0f;
     double sampleRate = 44100.0, levelEnvelope = 0.0;
-    double hitTarget = 0.0;
+    double hitTarget = 0.0, followAttackStep = -1.0;
     double pumpLevelEnvelope = 0.0, pumpActivityEnvelope = 0.0, pumpTarget = 0.0;
     double pumpReleaseStartLevel = 0.0, pumpReleaseStartActivity = 0.0;
     double pumpReleasePhase = 1.0, pumpReleaseStep = 1.0;
     double attackCoefficient = 0.0, releaseCoefficient = 0.0;
     float lastAttack = -1.0f, lastRelease = -1.0f;
     int offset = 0, count = 0, triggerNote = -1;
-    int attackSamples = 1, attackRemaining = 0;
+    int attackSamples = 1, pumpAttackRemaining = 0, followAttackRemaining = 0;
     bool initialiseAmount = true;
 };

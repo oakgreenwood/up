@@ -120,7 +120,8 @@ LP on a non-directional pad opens the same `#D9D9D9` playing area used for
 cursor shake. It replaces the grid, section gap and noise panel. The area shows
 centred black (`#000000`) `HIT TOUCHPAD TO PLAY` and two bottom controls,
 `TRACK MIDI` and `AUDIO TRIGGER`. The first click or tap-to-click in the area
-plays a hit. The close cross or a click outside dismisses the area.
+plays a hit. Use the close cross or click empty editor background to dismiss the
+area. Interacting with a control keeps Live Play open.
 The grid returns to its previous page.
 
 Pads with a separate `p2` pitch show a one-pixel `#989191` outline for the
@@ -195,31 +196,33 @@ start generating notes.
 
 Centred `MOVE CURSOR TO SHAKE` text is 30 px bold and `#716C6C` while disabled.
 The smaller 22 px black `CLICK TO START` text beneath it is a prompt.
-Clicking anywhere inside the area except TRACK MIDI toggles shaking, including
-clicks on either text. Enabling shake turns the instruction black and changes the prompt
-to `CLICK TO STOP`. Clicking again disables new shake gestures, restores the
-grey instruction and returns the prompt to `CLICK TO START`; the area stays open.
+Clicking inside the area outside TRACK MIDI and ACCENTS toggles shaking,
+including clicks on either text. Enabling shake turns the instruction black
+and changes the prompt to `CLICK TO STOP`. Clicking again disables new shake
+gestures, restores the grey instruction and returns the prompt to
+`CLICK TO START`. The area stays open.
 A `TRACK MIDI: ON` / `TRACK MIDI: OFF` button sits at the area's bottom
 centre and uses the existing saved routing choice. Clicking it also enables
 shake if disabled; an already enabled session stays enabled.
 
-A cross above the area's top-right corner closes it. Clicking anywhere outside
-the area within the editor also closes it, including over other controls.
+The Loose knob sits above the playing area. It and the other interactive
+controls keep Live Play open. Click empty editor background or the cross above
+the area's top-right corner to dismiss it.
 Closing or hiding the editor stops new gestures, invalidates the old target,
 releases the helper lease and pending input checks, and restores the grid/noise
 panel. Existing sounding voices retain their normal tails. Reopening starts
 disabled again. The grid's selected page is retained.
 
 While this area is open, cursor shaking is confined to its bounds and excludes
-the TRACK MIDI control. Leaving the area rebases the gesture so re-entry does
-not turn the pointer jump into a stroke. Mouse-button drags do not shake.
-ED opens the separate sample editor instead.
+TRACK MIDI. Leaving the area rebases the gesture so
+re-entry does not turn the pointer jump into a stroke. Mouse-button drags do
+not shake. ED opens the separate sample editor.
 
 When the sample editor is open for a group containing `_u` or `_d` sounds, `SHAKE`
 appears at the top right, on both tabs. It defaults off and is editor-session
 state, not a saved/automatable parameter. When enabled, cursor movement anywhere
-inside the editor (including over child controls) triggers the selected group
-without clicking. Knob/handle drags retain their normal editing behavior and do
+inside the editor triggers the selected group without clicking, except over
+the SHAKE tuning controls. Knob/handle drags retain their normal editing behavior and do
 not generate shake hits. Leaving the editor rebases the cursor so re-entry does
 not interpret the jump as a stroke. Hiding/closing the editor or closing sample
 editing disables the mode. Selecting another directional group resets the
@@ -229,8 +232,9 @@ gesture and target; selecting an ordinary group turns it off.
 It defaults off for new state and reuses the saved `virtualMidiInput` choice:
 off = internal SHAKE audition; on = send through `ULICHPERC MIDI`, playing only
 returned DAW input instead of also triggering locally. Normal incoming MIDI
-continues to play in either mode. Mode changes reset the gesture/target and
-pending checks without disabling SHAKE. The button follows restored project
+continues to play in either mode. Mode changes reset stroke and accent history,
+the target, and pending checks. The active session keeps its direction axis.
+The button follows restored project
 state and is not an automatable host parameter. There is no routing popup or
 RECORD/PLAY control, and no recording-state detector or Control Surface is needed.
 
@@ -245,7 +249,7 @@ ordinary MIDI voices. Discovery remains timer work, not mouse-motion work.
 
 TRACK MIDI + SHAKE explicitly selects the input check, independently of whether
 the DAW is stopped, playing or recording. The first unanswered stroke for each
-`_u`/`_d` pitch starts a one-second wait before sending. Only incoming positive
+U, D or accent pitch starts a one-second wait before sending. Only incoming positive
 note-ons of that exact pitch, on any channel, acknowledge it. Local generated
 activity, note-offs, resets and other pitches do not. Repeated unanswered strokes
 do not extend the deadline; failed helper sends still arm it.
@@ -257,21 +261,54 @@ Recording start/stop alone does not change the selected mode or cancel checks.
 An unrelated controller playing the same pitch can satisfy the check; this is
 input presence, not source-port identification or proof of recorded clips.
 
-`ShakeGesture` estimates velocity from the first usable motion events, rather
-than waiting for the 30 Hz UI timer or a completed stroke. Three logical pixels
-start the first stroke. A reversal more than roughly 110 degrees, accumulating
-six pixels, starts the next hit; a slowly adapting direction tolerates slight
-curves. Reversals are at least 12 ms apart to reject jitter. Continuous movement
-in one direction does not repeat hits. Speed maps to MIDI velocity 1..127 with
-a square-root curve, normalized to editor width; there is no additional control.
+Stroke Travel is 20 logical pixels. The first hit measures displacement from the starting point
+and defines U. Later hits measure travel along the U/D axis. Velocity uses
+average speed from the start of the qualifying stroke.
 
-First movement sends the selected group’s `_u` MIDI note; reversals alternate
-with its adjacent `_d` note. Both notes share the same editing group, velocity
-pools, four-second timeout and opposite-direction choke rules. The
-first event after a pause longer than 100 ms establishes a fresh speed baseline;
-direction is retained until the four-second timeout. Host playback starts also
-reset the gesture before its next movement. Stopping the cursor does not mute
-an ordinary one-shot. Generated MIDI is described in
+Stroke Timeout is 75 ms. A stroke arms the fallback after traveling one quarter of the trigger distance,
+with a 3 px minimum. A further move reaching Stroke Travel before the deadline
+sends the hit immediately. An armed stroke can fire at the deadline even if the
+cursor stops. A reversal cancels the old stroke. The fallback averages motion
+over the elapsed measurement including any time spent still.
+
+D points opposite U. Hits are at least 12 ms apart to reject jitter. After
+calibration, movement near perpendicular to the axis does not start a stroke.
+After at least 30 ms without cursor movement, the next stroke can use either
+direction.
+
+SHAKE accents are automatic. U must exceed the previous D by at least
+23 MIDI velocity points.
+The comparison uses U's measured velocity and D's velocity after LINK U/D,
+using measured U as the link reference. The 20-point output limit applies
+to the velocity sent as MIDI.
+D can play in any velocity layer, and accents must be at least 1.2 seconds
+apart. The v3 check uses the previous hit's emitted MIDI velocity after
+linking and output limiting. If that velocity is in v3, the next U plays as
+an ordinary U. If a D or accent note is still waiting for playback, the next
+U can also play as an ordinary U.
+The SHAKE velocity curve uses a 2.0x speed multiplier through measured velocity
+70. Above that speed, the multiplier decreases to 1.4x at full scale, about
+2.8 editor widths per second. Measured MIDI velocity ranges from 1 to 127.
+By default, consecutive SHAKE hits can differ by at most 20 MIDI velocity points.
+D is linked to within five points of the last accepted U for both full-travel
+and timeout strokes. D's cursor speed determines its velocity within that range.
+After two seconds without a hit or a stroke-history reset, the next hit uses
+its measured velocity and linking resumes once a U stroke is accepted.
+Loose ranges from 0% to 100% for both directions. At the default 0%, U fades
+over the incoming D sample's first positive JSON transient time, and D fades
+over the incoming U sample's transient time. The fallback is 100 ms. The
+outgoing sample's remaining playback time caps the fade and sets its duration
+at 100%.
+Double-click restores 0%.
+
+The first stroke sends the selected group's `_u` MIDI note. Later strokes
+follow the calibrated axis. A qualifying U stroke plays an accented `_d`, and
+the next physical D plays `_u` once. Normal D playback begins at 20 ms with a
+10 ms fade-in. Accented D uses the selected start with a 100 ms fade-in. The
+accent has a separate MIDI pitch so recorded clips preserve the fade. The axis lasts
+for the SHAKE session. A two-second pause clears the accent reference. Host
+playback and recording starts also clear stroke history. Ordinary one-shots
+finish their tails when the cursor stops. Generated MIDI is described in
 [shake recording](building.md#shake-midi-recording).
 
 ### Captured MIDI
@@ -310,9 +347,9 @@ Message-thread IPC polling is capped at 5 Hz while pending; it stops after
 15 seconds and never automatically retries an uncertain insertion. The native
 drag workflow remains available in every host.
 
-Recording start also resets the shake direction and up/down sequence, including
-punching into recording during playback. The first cached stroke therefore starts
-with `_u`, matching the clip's first directional hit when replayed.
+Recording start also clears SHAKE stroke history, including when punching into
+recording during playback. The first cached stroke follows the session's
+calibrated direction and can be U or D.
 
 The clip retains silence measured from a playback/recording start, plus note
 velocities, channels and beat timing. A stopped-idle take begins at its first hit.
@@ -382,7 +419,11 @@ metadata hide these controls.
 
 The `SAMPLE` waveform shows the first numbered variation from the velocity
 layer that contains MIDI velocity 64. If that layer is empty, it uses the
-nearest populated layer.
+nearest populated layer. Directional groups show separate labeled U and D
+waveforms for the available directions, with the same selection rule applied
+within each direction. The existing representative source stays on top and
+defines the shared trim handles, fade handles, and millisecond values.
+Additional plots show the shared edits mapped to each source's own length.
 It uses 1024 min/max bins per channel prepared while embedded samples load,
 without scanning source audio in the editor. Stereo sources have two stacked
 lanes; mono sources have one. The waveform takes about one third of the modal
@@ -404,12 +445,12 @@ pass if that end is still ahead of its playback position, or from the next
 repeat otherwise.
 
 A one-pixel `#CDD0C3` line shows playback in the SAMPLE waveform at the same
-30 Hz refresh rate as the noise playhead. For overlapping hits, it follows the
-most recently started voice still playing in the selected group. Each voice's
-position within its own trimmed region is mapped onto the displayed variation's
-trim range, so variations of different lengths still show their progress. The
-line disappears when that source finishes, the selected group is idle, or the
-plugin is bypassed.
+30 Hz refresh rate as the noise playhead. Each plot follows the most recently
+started voice still playing in its direction within the selected group. Each
+voice's position within its own trimmed region is mapped onto the displayed
+variation's trim range, so variations of different lengths still show their
+progress. The line disappears when no matching source is playing or the plugin
+is bypassed.
 
 Attack and Release belong to the selected sample group. Both accept 0..2000 ms;
 Attack defaults to 0 ms and Release to 60 ms. For non-warp groups, slanted line
@@ -426,9 +467,17 @@ while it is open. A click on empty editor background outside the modal closes
 it, while an outside interactive child control keeps it open. The cross icon
 just above the modal's top-right corner also closes it.
 
+## Global Transient Fade
+
+The global `Transient Fade` knob sits immediately right of Pomyatost. It adjusts
+the lead-in to later warped transients from 0 to 100 ms in 1 ms steps while
+Pomyatost is active. Pomyatost shapes the lead-in to the first warped transient
+and to all non-warped transients. Double-click restores Transient Fade to 0 ms.
+Its APVTS attachment supports automation and state recall.
+
 ## Global OTT
 
-The global `OTT` knob sits immediately right of Pomyatost, with the existing
+The global `OTT` knob sits to the right of Transient Fade, with the existing
 image knob style and an `OTT` label, without a numeric input or value display.
 It controls compression strength from 0% to 100% in 1% steps, defaults to 0%,
 and double-click resets to 0%. Its ordinary APVTS attachment supplies automation
@@ -649,13 +698,28 @@ appear together at the top left. Velocity layers and variations do not add cells
 Cells are ordered by the immutable inventory, nine numbered sounds per page;
 the last page leaves unused space empty.
 
-Cell text and border use `#8E8B8B`, `#CA7A7A` during playback and black on hover
-(hover takes priority). Hover hides the notes and shows three 30-pixel circle
-buttons across the top: LP, ED and RP. Their background is `#A5A4A4`, with black
+The cell border uses `#CA7A7A` during playback, including when the pad actions
+are visible. At rest the border is black when actions are visible and
+`#8E8B8B` otherwise. Cell text uses black when actions are visible.
+Hovering or clicking the pad body hides the notes
+and shows three 30-pixel circle buttons across the top: LP, ED and RP.
+A click also auditions one hit at velocity 100. The clicked pad keeps its
+actions visible until the pointer enters another pad or a page is selected. Repeated
+clicks cycle through its pitch slots in order, playing U then D for each
+directional slot before advancing. The buttons retain their separate actions.
+Their background is `#A5A4A4`, with black
 text and outline. LP opens the shake area for directional sounds and the
 touchpad area for other sounds. ED opens editing; RP has no action yet.
 These are real JUCE button children,
 with hover maintained while moving between the cell and its buttons.
+
+When the editor background or sample grid has keyboard focus, Left and Right
+move one pad in sample order, and Up and Down move one row. Navigation starts
+from the selected or hovered pad, or selects the first pad on the current page
+if neither is present. Each new selection auditions a hit using the same
+pitch/direction cycle as a click. Moving to a pad on another page opens that
+page and updates its indicator. Moving the pointer onto a different pad
+clears the keyboard selection and shows the hovered pad's actions.
 
 Pages are selected with 32-pixel horizontal lines and 15-pixel gaps, centred
 below the grid. Lines use `#B2B2B2` normally, `#696868` when selected and
@@ -663,8 +727,8 @@ below the grid. Lines use `#B2B2B2` normally, `#696868` when selected and
 A 30 Hz message-thread poll reads the existing packed atomic voice playhead
 snapshots for every pitch group. Any playing pitch/direction highlights its
 cell and page, including hidden pages. This follows voice playback rather than
-held MIDI keys and clears at voice end or bypass. No audio-thread UI callbacks,
-new shared containers, or new host parameters are introduced. The grid hides
+held MIDI keys and clears at voice end or bypass. Pad auditions play internally
+and contribute to this activity. The grid hides
 while the sample editor or Live Play area is open and preserves its current page.
 
 See the [grid handoff audit](realtime-audio-audit-sample-grid.md).

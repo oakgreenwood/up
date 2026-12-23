@@ -16,32 +16,35 @@ public:
     static_assert(maxEvents * (3 + sizeof(int32_t) + sizeof(uint16_t)) <= 2048);
     struct Event { juce::MidiMessage message; int position = 0; bool resetSequence = false; };
 
+    explicit ShakeMidiState(int midiChannel = 1) noexcept : channel(midiChannel) {}
+
     // Message thread only. A new session invalidates commands for the old target.
-    void setTarget(int primaryNote, int alternateNote) noexcept
+    void setTarget(int primaryNote, int alternateNote, int accentNote = -1) noexcept
     {
         const auto encode = [](int note) { return note >= 0 && note <= 127 ? static_cast<uint64_t>(note + 1) : 0; };
         const auto previous = target.load(std::memory_order_relaxed);
-        // The two low bytes hold the notes plus one, or zero if disabled.
-        const uint64_t generation = (previous >> 16) + 1;
+        // The three low bytes hold the notes plus one, or zero if disabled.
+        const uint64_t generation = (previous >> 24) + 1;
         const auto primary = encode(primaryNote);
         const auto alternate = primary != 0 ? encode(alternateNote) : 0;
-        target.store((generation << 16) | (alternate << 8) | primary, std::memory_order_release);
+        const auto accent = primary != 0 ? encode(accentNote) : 0;
+        target.store((generation << 24) | (accent << 16) | (alternate << 8) | primary,
+                     std::memory_order_release);
     }
 
-    bool trigger(int velocity, bool alternate) noexcept
+    bool trigger(int velocity, size_t noteIndex) noexcept
     {
+        if (noteIndex >= 3)
+            return false;
         const auto session = target.load(std::memory_order_acquire);
-        const int note = static_cast<int>((session >> (alternate ? 8 : 0)) & 0xff) - 1;
-        if (note < 0)
-            return false;
-        const auto write = writeIndex.load(std::memory_order_relaxed);
-        const auto next = (write + 1) % queueSize;
-        if (next == readIndex.load(std::memory_order_acquire))
-            return false;
-        queue[write] = { session, juce::jlimit(1, 127, velocity), getResetGeneration(),
-                         juce::Time::getMillisecondCounterHiRes(), note };
-        writeIndex.store(next, std::memory_order_release);
-        return true;
+        const int note = static_cast<int>((session >> (8 * noteIndex)) & 0xff) - 1;
+        return enqueue(session, note, velocity);
+    }
+
+    // Message thread only. An audition chooses its note directly.
+    bool triggerNote(int note, int velocity) noexcept
+    {
+        return enqueue(target.load(std::memory_order_acquire), note, velocity);
     }
 
     void resetForPlayback() noexcept
@@ -79,7 +82,7 @@ public:
                 continue;
             if (!keepGates || remaining <= frames)
             {
-                append(juce::MidiMessage::noteOff(1, note), keepGates ? remaining - 1 : 0);
+                append(juce::MidiMessage::noteOff(channel, note), keepGates ? remaining - 1 : 0);
                 remaining = 0;
             }
             else
@@ -143,6 +146,20 @@ private:
         int note = 0;
     };
     static constexpr unsigned queueSize = 128;
+    bool enqueue(uint64_t session, int note, int velocity) noexcept
+    {
+        if (note < 0 || note >= 128)
+            return false;
+        const auto write = writeIndex.load(std::memory_order_relaxed);
+        const auto next = (write + 1) % queueSize;
+        if (next == readIndex.load(std::memory_order_acquire))
+            return false;
+        queue[write] = { session, juce::jlimit(1, 127, velocity), getResetGeneration(),
+                         juce::Time::getMillisecondCounterHiRes(), note };
+        writeIndex.store(next, std::memory_order_release);
+        return true;
+    }
+
     void discardQueued() noexcept
     { readIndex.store(writeIndex.load(std::memory_order_acquire), std::memory_order_release); }
 
@@ -165,11 +182,11 @@ private:
                 ++i;
         }
         if (remaining > 0)
-            append(juce::MidiMessage::noteOff(1, note), position);
-        append(juce::MidiMessage::noteOn(1, note, static_cast<juce::uint8>(velocity)), position, resetSequence);
+            append(juce::MidiMessage::noteOff(channel, note), position);
+        append(juce::MidiMessage::noteOn(channel, note, static_cast<juce::uint8>(velocity)), position, resetSequence);
         if (gateFrames <= frames - position)
         {
-            append(juce::MidiMessage::noteOff(1, note), position + gateFrames - 1);
+            append(juce::MidiMessage::noteOff(channel, note), position + gateFrames - 1);
             remaining = 0;
         }
         else
@@ -198,6 +215,7 @@ private:
     std::atomic<uint32_t> resetGeneration { 0 };
     std::array<int, 128> noteOffFrames {};
     std::array<Event, maxEvents> events;
+    const int channel;
     int gateFrames = 1323;
     double sampleRate = 44100.0;
     int eventCount = 0;

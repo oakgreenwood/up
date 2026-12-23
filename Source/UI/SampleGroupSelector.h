@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "SampleLibrary/PercussionSampleLibrary.h"
@@ -17,15 +18,20 @@ public:
     void setShakeGroup(int groupIndex);
     std::function<void(int)> onEdit;
     std::function<void(int)> onLivePlay;
+    std::function<bool(int)> onAudition;
+    bool keyPressed(const juce::KeyPress&) override;
     void resized() override;
 
 private:
     class Cell;
     class PageButton;
     void selectPage(int page);
+    void setSelectedCell(Cell*);
     void refreshActivity();
     std::vector<std::unique_ptr<Cell>> cells;
     std::vector<std::unique_ptr<PageButton>> pages;
     std::vector<bool> groupPlaying;
+    Cell* selectedCell = nullptr;
+    std::optional<juce::Point<int>> keyboardSelectionPointer;
     int selectedPage = 0;
 };

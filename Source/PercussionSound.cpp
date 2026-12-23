@@ -1,5 +1,6 @@
 #include "PercussionSound.h"
 #include <rubberband/RubberBandStretcher.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -88,16 +89,32 @@ PercussionSound::PercussionSound(const juce::String& soundName,
 
     // Always trust measured audio duration over JSON.
     metadata->lengthSec = lengthInSeconds;
+    for (const double timeSec : metadata->transients)
+    {
+        if (std::isfinite(timeSec) && timeSec > 0.0 && timeSec < lengthInSeconds)
+        {
+            defaultDirectionalFadeMs = timeSec * 1000.0;
+            break;
+        }
+    }
 
     // Loop tempo controls apply whenever JSON marks a source as a loop.
     warpEnabled = metadata->warp || metadata->loop;
 
-    // Prepare onset strength off the audio thread. One-shots have one hit;
-    // loop/warp sounds use their JSON onsets, independently of Punch settings.
-    if (!isOneShot() && metadata->hasTransientJson)
+    // One-shots use markers to time the Follow fade. Loop and warp sounds
+    // use markers as individual hits, independently of Punch settings.
+    const bool oneShot = isOneShot();
+    if (metadata->hasTransientJson)
         for (const double time : metadata->transients)
-            if (std::isfinite(time) && time >= 0.0 && time < lengthInSeconds)
+        {
+            if (!std::isfinite(time) || time < 0.0 || time >= lengthInSeconds)
+                continue;
+            if (!oneShot)
                 noiseTriggerPoints.push_back({ time, 0.0f });
+            else if (time > 0.0)
+                oneShotNoiseTransientFrames.push_back(time * sourceSampleRate);
+        }
+    std::sort(oneShotNoiseTransientFrames.begin(), oneShotNoiseTransientFrames.end());
     std::sort(noiseTriggerPoints.begin(), noiseTriggerPoints.end(),
         [](const auto& a, const auto& b) { return a.timeSeconds < b.timeSeconds; });
     noiseTriggerPoints.erase(std::unique(noiseTriggerPoints.begin(), noiseTriggerPoints.end(),
@@ -111,7 +128,7 @@ PercussionSound::PercussionSound(const juce::String& soundName,
         auto& point = noiseTriggerPoints[i];
         const double nextTime = i + 1 < noiseTriggerPoints.size()
             ? noiseTriggerPoints[i + 1].timeSeconds : lengthInSeconds;
-        const double endTime = isOneShot() ? lengthInSeconds
+        const double endTime = oneShot ? lengthInSeconds
             : std::min(nextTime, point.timeSeconds + 0.05);
         const int startFrame = static_cast<int>(juce::jlimit(0.0, static_cast<double>(numSamples),
             point.timeSeconds * sourceSampleRate));
@@ -134,6 +151,21 @@ PercussionSound::PercussionSound(const juce::String& soundName,
         << ", loop=" << (metadata->loop ? "true" : "false")
         << ", ignoreTransientShaper=" << (metadata->ignoreTransientShaper ? "true" : "false")
         << ", warp=" << (metadata->warp ? "true" : "false") << ")");
+}
+
+int PercussionSound::getOneShotNoiseAttackIntervals(int startFrame, int endFrame,
+                                                     double framesPerOutputFrame) const noexcept
+{
+    if (!std::isfinite(framesPerOutputFrame) || framesPerOutputFrame <= 0.0)
+        return -1;
+
+    const auto transient = std::lower_bound(oneShotNoiseTransientFrames.begin(),
+                                            oneShotNoiseTransientFrames.end(), startFrame);
+    if (transient == oneShotNoiseTransientFrames.end() || *transient >= endFrame)
+        return -1;
+
+    const double intervals = std::ceil((*transient - startFrame) / framesPerOutputFrame);
+    return static_cast<int>(std::min(intervals, static_cast<double>(std::numeric_limits<int>::max())));
 }
 
 double PercussionSound::quantizeWarpBpm(double hostBpm) noexcept

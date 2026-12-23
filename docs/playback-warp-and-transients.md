@@ -14,8 +14,8 @@ process global Rzhavchina, then OTT, then mix independent background noise.
 The prewarmer's persistent worker performs all cache rendering and reclamation.
 
 `HostTempoTracker` reports observed stopped-to-playing/recording transitions.
-Before MIDI dispatch, each start resets the sampler's up/down sequence so its
-first directional hit uses `_u`, independently of `prepareToPlay` or pause length.
+Before MIDI dispatch, each start resets the sampler's sequence and clears queued
+SHAKE hits. The editor clears stroke history and keeps the active session's axis.
 Missing host position data does not change the last known transition state.
 
 Rendering now uses fixed chunks of at most 512 frames to capture a noise trigger
@@ -38,6 +38,12 @@ Only generated notes are returned to VST3/AU output after input dispatch complet
 Bypass discards gestures and flushes pending generated note-offs on its next
 nonempty callback. See the [shake audit](realtime-audio-audit-shake-midi.md).
 
+Sample-grid auditions use a separate instance of the same bounded scheduler
+with 30 ms gates on MIDI channel 16. The processor merges its events at the same
+render boundaries and sends them directly to the sampler. They stay local even
+with TRACK MIDI enabled and are excluded from MIDI output and take capture.
+Bypass discards queued auditions and releases pending gates.
+
 AUDIO TRIGGER reads the optional mono/stereo input before clearing the output
 bus, which can share the same storage. It feeds the louder absolute channel
 sample to the [onset detector](samples-and-velocity.md#microphone-generated-hits)
@@ -51,7 +57,7 @@ timeout warnings. Returned
 notes supply playback and capture. Stale hits older than 250 ms are discarded.
 Mic hits replace queued gesture hits for that block and share their cap of 32
 triggers. Excess onsets are dropped while detection continues. The detector's
-60 ms minimum onset interval, quiet-time rearm, attack envelopes and delayed
+70 ms minimum onset interval, quiet-time rearm, attack envelopes and delayed
 retrigger check carry across block boundaries. Detector state resets on target or route changes, bypass,
 preparation or release. The output consists of the instrument mix, and bypass
 remains silent.
@@ -64,6 +70,11 @@ Pending previous note-offs still flush; returned MIDI alone plays/captures new
 hits. Switching off installs a new target session before clearing the runtime
 flag, so stale commands remain invalid. Existing voices/tails are not abruptly
 killed. Helper IPC/device/file work stays outside plugin render in both modes.
+
+When a cursor stroke's velocity measurement finishes, the local route
+enqueues the generated note and the virtual route sends through the helper
+and starts the input check. Host audio callbacks and the DAW return path can
+add latency.
 
 Incoming short positive-velocity note-ons update the fixed lock-free generation
 counter for their actual pitch. Generated local events never update that counter.
@@ -87,7 +98,7 @@ channel. The immutable sample-note inventory filters unmapped incoming notes.
 
 Observed playback start and recording start (including punch-in during playback)
 start a fresh take and invalidate the previous take's availability. These
-transport boundaries also reset the shake gesture and up/down sequence. While
+transport boundaries also clear SHAKE stroke and accent history. While
 neither playing nor recording, the first captured note-on after four seconds
 without a captured note-on starts a fresh take at that event. Frame time and a
 monotonic-clock check cover offline processing and suspended callbacks. The idle
@@ -258,8 +269,8 @@ noise. See the [multiple-import audit](realtime-audio-audit-noise-library.md).
 ### Noise Pump / Follow
 
 `NoiseSidechain` receives hit events from the selected sample group (or All
-samples). One-shots trigger once at source start. Loop/warp sounds use their
-transient JSON onsets on every playback pass, independently of Punch and
+samples). One-shots trigger once on their first rendered frame. Loop/warp sounds
+use their transient JSON onsets on every playback pass, independently of Punch and
 `ignoreTransientShaper`. A quiet continuous loop bed cannot keep the envelope
 open: only the markers retrigger it. Missing/empty valid markers fall back to
 one trigger at source start, repeated if the source loops; no onset detection
@@ -294,13 +305,20 @@ in preparation and reset via scalar indices on note reuse. No extra audio
 latency is introduced. Realtime warp follows the existing output timeline;
 Rubber Band's transient displacement can still differ from the offline cache.
 
-A hit starts a fixed 5 ms attack stage, followed by
-release. New hits restart attack from the current values without a zero reset;
+In Follow, a one-shot ramps linearly from its playback start to the first
+positive JSON transient inside the played region. The duration uses the
+actual start frame, including trim and directional offsets, and the note's
+latched playback speed. The target is reached on the first frame at or past
+the marker. A one-shot without a usable marker and every loop/warp hit use
+the default 5 ms exponential attack. Pump uses a fixed 5 ms attack for all
+hits. Each attack is followed by release.
+New hits restart attack from the current values without a zero reset;
 a quieter overlapping hit cannot pull an existing attack down. Long releases
 can merge successive pulses. Release remains 1..2000 ms, default 150 ms.
 
-Follow retains its exponential strength envelope `L`: its one-pole coefficients
-cover 99.9% of a step within the configured time, snapping within 1e-5 of the target.
+Follow's strength envelope `L` uses one-pole coefficients for the default attack
+and release. These cover 99.9% of a step within the configured time, snapping
+within 1e-5 of the target.
 Full Follow opens during attack and fades to exact silence on release. The
 maximum triggered gain above the base noise volume is fixed at +12 dB. Follow
 amount has separate background and boost behavior:
@@ -317,7 +335,7 @@ and Rise defaults, so legacy saved values or automation cannot override them.
 The existing cached conversion/smoothing initializes Rise directly at +12 dB.
 The square root is recomputed only while the existing smoothed Follow depth changes.
 
-Pump now has separate strength and unit ducking envelopes `Lp` and `Ap` that
+Pump has separate strength and unit ducking envelopes `Lp` and `Ap` that
 continue tracking even when Follow is selected. Attack uses the square of the
 existing exponential coefficient, making the remaining distance to the ducked
 target decay twice as fast (99.9% reached in 2.5 ms). The attack
@@ -462,10 +480,17 @@ additional material remain unperformed.
 ## Metadata And Tempo
 
 BinaryData JSON lookup uses the exact WAV stem: `1_v1_n1.wav` loads
-`1_v1_n1.transients.json`. Each velocity/variation/pitch suffix has its own file;
-older generated resource-name lookup is a fallback.
+`1_v1_n1.transients.json`, with older generated resource names also supported.
+When there is no exact match, directional WAVs use one shared file per numbered
+group and direction. For example, `26_v2_n3_u.wav` uses `26_u.transients.json`
+and `26_v2_n3_d.wav` uses `26_d.transients.json`. Place both files in
+`transients/`. The direction files cover all velocity, variation, and pitch
+slots in that numbered group. An exact WAV-stem JSON can override the shared
+file for an individual render.
 
 Fields: `sampleRate`, `bpm`, `warp`, `loop`, `ignoreTransientShaper`, `transients`.
+Transient positions are in source seconds. The bundled JSON also records
+`lengthSec` in seconds. Playback uses the duration measured from each WAV.
 Missing/invalid metadata falls back to one transient at `0.0`, `warp=false`,
 `loop=false`.
 
@@ -637,6 +662,22 @@ claim to reproduce any DAW's exact curve or its additional stereo-width UI.
 
 See [the Panorama realtime audit](realtime-audio-audit-panorama.md).
 
+## Pomyatost Transient Fade
+
+Pomyatost uses the same hold and exponential curve in both directions. On
+non-warped samples it fades into every played transient. On warp-enabled
+samples it mirrors the decay only into the first source transient. A fresh
+note uses the lead-in from the played start. On a held loop, the decay from
+the last played hit and the mirrored fade into the first source hit share the
+interval across the wrap. If trim excludes the first source marker, the
+mirrored fade for the warped sample is skipped. A short interval can fit
+entirely within the protected hold.
+
+Transient Fade adds a linear rise into later transients on warp-enabled
+samples while Pomyatost is active. Its duration is measured in playback
+milliseconds in direct, cached and live-warp playback. Overlapping fade-in and
+fade-out curves use the higher gain. Pomyatost at zero bypasses the envelope.
+
 ## Punch And Pitch
 
 `samplePunch` rises from unity during the 7 ms before each transient, reaches
@@ -699,6 +740,10 @@ for key-held MIDI note-off. One-shots continue ignoring MIDI note-off but now
 fade at their trimmed end. Live warp drains final output before finishing;
 feeding its final input no longer starts an early ADSR release.
 
+Ordinary down hits impose a 20 ms minimum start in original source time, clamped
+to the selected region. Down hits apply a separate linear fade before voice
+effects, using 10 ms of output time for ordinary hits and 100 ms for accents.
+
 ## One-Shot Playback
 
 One-shots read the immutable original sample through `SamplePlaybackRenderer`.
@@ -716,10 +761,17 @@ reclamation. See [the one-shot removal audit](realtime-audio-audit-oneshot-pitch
 for remaining plugin-wide realtime blockers.
 
 For directional sample groups, a `_d` hit chokes the same group's active `_u`
-voices over 40 ms; a `_u` hit chokes that group's active `_d` voices over 130 ms.
-The choke is independent of the one-shot note-off rule and the saved Release
-parameter. Both frame counts and reciprocals are prepared from the valid host
-sample rate; scheduling selects by the outgoing voice's actual direction.
+voices and a `_u` hit chokes its active `_d` voices. The sound loader caches
+the first positive, finite in-range JSON transient in milliseconds, with a
+100 ms fallback. At note-on, the synth snapshots Loose and reads the selected
+incoming sound's cached transient time for its direction.
+Each outgoing voice estimates the frames from its current playback position
+to its current trimmed end using its playback rate and warp mode. Loose
+interpolates from the incoming transient duration capped to that length at 0%
+to the full remaining length at 100%. For held loops this is the end of the current
+pass. The frame count and reciprocal remain fixed through the scheduled fade.
+The choke is
+independent of one-shot note-off and the saved Release parameter.
 After the shared effect latency, a quadratic ease-out fades the final stereo
 voice output and its delayed noise
 hits. It also fades any formant/EQ tail; at exact zero the voice is cleared
@@ -943,12 +995,14 @@ voice leases release. See [the recent warp-cache realtime audit](realtime-audio-
 
 ## Fixed Direction MIDI Notes
 
-Directional groups reserve adjacent up/down MIDI notes. The loader registers a
-fixed 128-entry down-note-to-root table before rendering. Synth dispatch resolves
+Directional groups reserve adjacent up/down MIDI notes and an accent alias below
+the regular note map. The loader registers a fixed 128-entry alias-to-root table
+before rendering. Synth dispatch resolves
 the incoming note to the canonical group for layer selection/choke identity,
-then chooses up for the root and down for its alias. Voices retain the actual
+then chooses up for the root and down for either alias. Voices retain the actual
 input note for note-off and the sound root for shared effects, spectrum, noise
-and playhead state. Ordinary groups remain single-note mappings. SHAKE carries
-a direction bit through its existing fixed queue; generated output and captured
-MIDI contain the actual alternating notes. The virtual helper is unchanged.
+and playhead state. Ordinary groups remain single-note mappings. SHAKE selects
+the note pitch on the message thread. Generated output and captured MIDI contain
+that pitch, including the separate accent pitch for an accented up stroke. Both
+down pitches share the same variation pools and opposite-direction choke behavior.
 See [direction note audit](realtime-audio-audit-direction-notes.md).
