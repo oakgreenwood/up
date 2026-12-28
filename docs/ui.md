@@ -5,8 +5,72 @@ attachments, automation, or persistence, see [parameters and state](parameters-a
 Audio/message-thread activity handoff changes require the
 [realtime audio audit](../.agents/skills/realtime-audio-audit/SKILL.md).
 
-The plugin editor opens at 1320 x 670 pixels with 18-pixel inner padding.
+The plugin editor defaults to 100% (1320 × 670 logical pixels), with 18-pixel
+inner padding at that scale.
 The main editor background is `#CDD0C3`.
+
+## Editor layout and zoom
+
+Right-click the editor background to choose 70%, 85%, 100%, 115%, or 130%.
+The editor requests nominal window sizes of 924 × 469, 1122 × 570, 1320 × 670,
+1518 × 771, and 1716 × 871, respectively, before host display scaling. If the
+host provides less space, the editor fits the layout uniformly within it.
+The last selected zoom is a per-user preference shared across instances,
+projects, and plugin formats. Each editor reads it when opened. Editors
+that are already open keep their current zoom.
+
+Lay out components once in the 1320 × 670 content component. Its transform
+scales text, icons, gaps, and hit targets together, independently of host DPI.
+Compute shared edges and remaining space from the surrounding component bounds.
+The groove panel fills the remaining left column and the groove browser uses
+the pad grid's bounds at every zoom level. OS dialogs and host window chrome
+use their own scaling.
+
+## Grooves
+
+GROOVES fills the global page column between the left margin and the pad grid,
+using the pad-to-noise section gap. The four global knobs share the row below.
+GROOVES opens a searchable list in the pad grid’s bounds. The funnel reveals
+an inclusive BPM range and a BEAT selector containing the library’s time
+signatures. Name, BPM and BEAT filters apply together.
+
+Press a row’s play icon to loop that pattern through the sampler at its stored
+tempo. Pause, close or Escape stops the audition. Clicking the rest of the row
+loads that pattern and returns to the pads. The current pattern also has a
+loop/pause control. Click its name to edit it in place. Press Enter to
+commit the name or Escape to cancel. The bookmark appears
+for a new, renamed or recorded draft and writes it to the shared library.
+NEW and selecting a row switch the working pattern. Save first to keep the
+previous draft in the library.
+
+REC opens recording setup for the current groove. NEW creates an empty numbered
+two-bar pattern using the project meter (4/4 when unavailable). Choose 2, 4 or 8
+bars. Click either meter number to type, drag it horizontally or vertically, or
+use arrow keys. The numerator accepts 1–99 and the denominator accepts 1, 2, 4,
+8, 16, 32 or 64. The active number has a gray highlight.
+
+The header BPM follows project tempo by default. Click to type, drag horizontally
+or vertically, or use the arrow keys to set a fixed whole value from 20 to 999.
+Double-click to restore project sync. Editing BPM before the first groove is
+created starts a draft.
+
+START counts one bar in the selected meter at the groove's BPM, then plays and
+records the pattern in a loop. The Woodpecker shows Back at rest and briefly
+switches to Hit when a metronome click begins. The metronome clicks on each
+denominator beat, accenting the start of each bar. The filled recording circle
+pulses, the BPM and meter controls lock,
+and the preview shows the loop position and newly recorded hits in red.
+REVERT restores the last played pad to its state before its latest pass,
+including its U, D and accent pitches. Press REVERT repeatedly to undo earlier
+pad passes until the notes match the pattern at START. STOP returns to the normal card
+for audition, save or MIDI drag. Opening GROOVES also stops a take.
+The preset selector, dice and settings icon are display-only.
+
+The current groove and library previews draw SHAKE accents on the corresponding
+D lane for that pitch and MIDI channel. Audition, saved grooves and dragged MIDI
+use the original accent note.
+Drag the file icon to a DAW to export the current working notes as one MIDI
+clip, including the groove tempo, meter, channels and velocities.
 
 ## Background Noise
 
@@ -26,7 +90,7 @@ The panel takes 30% of the padded area's width and 60% of its height
 are unchanged. The sample grid occupies the bottom centre with a 30-pixel gap
 between its right edge and the noise panel.
 
-Source starts with an `Upload file` action, then lists every embedded `noise/*.wav` without its extension, followed by
+Source starts with an `Upload file` action, then lists every embedded `audio/noise/*.wav` without its extension, followed by
 one entry for each custom noise. Empty reserved host slots are omitted. Both dropdowns
 use bold black text, simple chevrons and no box/background; long source names
 truncate with an ellipsis. Trigger defaults to All samples and includes each
@@ -107,10 +171,13 @@ double-click reset. Attack is fixed at 5 ms and Follow Rise at +12 dB, including
 for older projects; neither has a knob or value readout. Release returns noise
 in Pump and fades it out in Follow.
 
-The whole panel hides while Edit Samples is open, ending any active waveform
-gesture. Noise parameters remain global, saved/automatable and excluded from
-Apply to All. See [trim playback](playback-warp-and-transients.md#background-noise)
-for the 2 ms edit fades and region-boundary crossfade.
+`NoisePanel` owns the controls, layout, attachments and source menu refresh.
+The editor places the panel, opens the native upload picker and handles
+editor-wide drops. The whole panel hides while Edit Samples is open, ending
+any active waveform gesture. Noise parameters remain global, saved/automatable
+and excluded from Apply to All. See
+[trim playback](playback-warp-and-transients.md#background-noise) for the 2 ms
+edit fades and region-boundary crossfade.
 
 ## Sample Effects Modal
 
@@ -166,24 +233,6 @@ returns the note.
 Routing screenshots are embedded PNGs under `ui/info/AUDIO TRIGGER`. Their
 basenames match the resource names in `Source/UI/InputRoutingGuide.h` with
 `.png` replacing `_png`. For example, Ableton Live uses `ableton.png`.
-
-macOS Debug builds log Touchpad Live Play click events, pressure events, and
-MIDI velocities to the system log. To capture a trace while playing, run:
-
-```sh
-/usr/bin/log stream --style compact --predicate 'subsystem == "audio.ulichperc" AND category == "trackpad"'
-```
-
-To trace microphone Live Play in a macOS Debug build, run:
-
-```sh
-/usr/bin/log stream --style compact --predicate 'subsystem == "audio.ulichperc" AND category == "input-control"'
-```
-
-The trace shows detected peaks, suppressed retriggers and the local and incoming
-MIDI note-ons sent to playback while AUDIO TRIGGER is on. Use `audioMs` to
-compare the timing of events within a device session. The editor drains a fixed
-event queue and writes the logs. The trace contains peak levels and MIDI events only.
 
 ### Cursor Shake Mode
 
@@ -640,7 +689,8 @@ suffix may remain in the field, but arbitrary letters, whitespace, other
 characters, misplaced signs and multiple decimal points reject the entire edit
 without replacing selected text. Empty text, a lone sign and a trailing decimal
 point are allowed while editing; committing these incomplete values restores the
-latest parameter display with its unit.
+latest parameter display with its unit. `NumericValueInput` implements these
+editable fields and is also used for groove tempo and meter entry.
 
 Clicking the value selects its text for editing. Enter, Tab or clicking elsewhere
 commits a complete value; Escape cancels. Valid numeric input still uses the
@@ -698,18 +748,20 @@ appear together at the top left. Velocity layers and variations do not add cells
 Cells are ordered by the immutable inventory, nine numbered sounds per page;
 the last page leaves unused space empty.
 
-The cell border uses `#CA7A7A` during playback, including when the pad actions
+The cell border uses `#CA7A7A` while a trigger is active, including when the pad actions
 are visible. At rest the border is black when actions are visible and
 `#8E8B8B` otherwise. Cell text uses black when actions are visible.
 Hovering or clicking the pad body hides the notes
 and shows three 30-pixel circle buttons across the top: LP, ED and RP.
-A click also auditions one hit at velocity 100. The clicked pad keeps its
-actions visible until the pointer enters another pad or a page is selected. Repeated
+Pressing the pad auditions at velocity 100. A warp or loop sample plays until
+mouse release or the end of the sample. Samples marked as loops repeat while
+held and use their release fade when the button is released. The clicked pad
+keeps its actions visible until the pointer enters another pad or a page is selected. Repeated
 clicks cycle through its pitch slots in order, playing U then D for each
 directional slot before advancing. The buttons retain their separate actions.
 Their background is `#A5A4A4`, with black
 text and outline. LP opens the shake area for directional sounds and the
-touchpad area for other sounds. ED opens editing; RP has no action yet.
+touchpad area for other sounds. ED opens editing. RP opens the replacement picker.
 These are real JUCE button children,
 with hover maintained while moving between the cell and its buttons.
 
@@ -723,12 +775,34 @@ clears the keyboard selection and shows the hovered pad's actions.
 
 Pages are selected with 32-pixel horizontal lines and 15-pixel gaps, centred
 below the grid. Lines use `#B2B2B2` normally, `#696868` when selected and
-`#CA7A7A` while any sound on that page plays (playback takes priority).
-A 30 Hz message-thread poll reads the existing packed atomic voice playhead
-snapshots for every pitch group. Any playing pitch/direction highlights its
-cell and page, including hidden pages. This follows voice playback rather than
-held MIDI keys and clears at voice end or bypass. Pad auditions play internally
-and contribute to this activity. The grid hides
-while the sample editor or Live Play area is open and preserves its current page.
+`#CA7A7A` while a trigger on that page is active. A roughly 60 Hz poll reads
+the voice's trigger snapshot. Note-off clears the highlight even during a
+one-shot tail or while the sustain pedal holds the note. Mouse-held auditions
+clear on release, and keyboard auditions use a short internal gate. The grid
+preserves its current page while the sample editor, Live Play area or replacement
+picker is open.
 
 See the [grid handoff audit](realtime-audio-audit-sample-grid.md).
+
+### Sample Replacement Picker
+
+RP targets the entire numbered pad. The picker opens in the same position and
+size as the pad grid, including the page selector area. The noise panel stays
+visible and usable while the picker is open.
+
+The picker has three columns with one entry per numbered sample, a vertical scrollbar
+when needed, and a partial final row when the inventory requires one. Labels
+use JSON names or the sample number from the filename.
+
+Press an entry to audition its first pitch. Holding and releasing work as on
+the pad grid. A click shows the black outline and replacement icon.
+Click the same entry again to confirm and return to the grid. Clicking a
+different entry previews that choice. The close button and Escape cancel the
+pending choice. Search and filter are placeholders. An entry uses the main grid's
+`#CA7A7A` red while an incoming MIDI trigger is active for any of its pitches.
+
+The grid updates its displayed MIDI notes after confirmation. The new sample
+starts at the pad's first note and brings all pitch slots, U/D pairs, velocity
+layers and variations. Later pads shift by the difference in MIDI range width.
+The numbered pad keeps its slot identity. ED opens the assigned pitch's settings,
+and Live Play uses the updated MIDI map.

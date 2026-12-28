@@ -12,17 +12,15 @@ public:
     using Touch = std::optional<juce::Point<float>>;
     explicit TrackpadPlayView(std::function<void(int, Touch, double)> onHit);
     ~TrackpadPlayView() override;
+    void updateNativeBounds();
     void setPassThroughBounds(juce::Rectangle<int> bounds) { passThroughBounds = bounds.toFloat(); }
-#if JUCE_DEBUG
-    static void logMidiHit(int note, int velocity, bool trackMidi, bool accepted);
-#endif
 
 private:
     struct ViewClass;
     void timerCallback() override;
     void visibilityChanged() override;
     void clearContacts();
-    void finishHit(const char* reason);
+    void finishHit();
 
     const std::function<void(int, Touch, double)> hit;
     juce::Rectangle<float> passThroughBounds;

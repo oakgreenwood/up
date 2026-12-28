@@ -1,5 +1,6 @@
 #include "SampleGroupSelector.h"
 #include <algorithm>
+#include <utility>
 
 namespace
 {
@@ -28,7 +29,7 @@ public:
 class SampleGroupSelector::Cell final : public juce::Component
 {
 public:
-    Cell(SampleGroupSelector& parent, int number) : owner(parent), sampleNumber(number)
+    Cell(SampleGroupSelector& parent, int slot, int number) : owner(parent), sampleNumber(number)
     {
         for (auto* button : { &lp, &ed, &rp })
         {
@@ -37,7 +38,7 @@ public:
         }
         lp.setTooltip("Open live play area");
         ed.setTooltip("Edit sample");
-        rp.setTooltip("Replace sample (not yet available)");
+        rp.setTooltip("Replace sample");
         lp.onClick = [this]
         {
             if (owner.onLivePlay)
@@ -47,6 +48,11 @@ public:
         {
             if (owner.onEdit)
                 owner.onEdit(editGroup);
+        };
+        rp.onClick = [this, slot]
+        {
+            if (owner.onReplace)
+                owner.onReplace(slot);
         };
     }
     ~Cell() override
@@ -96,16 +102,36 @@ public:
         }
         updateActions();
     }
-    void mouseUp(const juce::MouseEvent& event) override
+    void mouseDown(const juce::MouseEvent& event) override
     {
-        if (event.eventComponent != this || !event.mods.isLeftButtonDown()
-            || event.mouseWasDraggedSinceMouseDown() || !getLocalBounds().toFloat().contains(event.position))
+        if (event.eventComponent != this || !event.mods.isLeftButtonDown())
             return;
 
         owner.grabKeyboardFocus();
         owner.keyboardSelectionPointer.reset();
         owner.setSelectedCell(this);
-        audition();
+        if (owner.onAuditionPress && !auditionNotes.empty())
+        {
+            heldAudition = owner.onAuditionPress(auditionNotes[nextAudition]);
+            if (heldAudition != 0)
+                nextAudition = (nextAudition + 1) % auditionNotes.size();
+        }
+    }
+    void mouseUp(const juce::MouseEvent& event) override
+    {
+        if (event.eventComponent == this)
+            releaseAudition();
+    }
+    void visibilityChanged() override
+    {
+        if (!isShowing())
+            releaseAudition();
+    }
+    void releaseAudition()
+    {
+        const auto hold = std::exchange(heldAudition, 0);
+        if (hold != 0 && owner.onAuditionRelease)
+            owner.onAuditionRelease(hold);
     }
     void audition()
     {
@@ -127,6 +153,7 @@ public:
     std::vector<int> groups;
     std::vector<int> auditionNotes;
     size_t nextAudition = 0;
+    uint32_t heldAudition = 0;
     juce::String notes;
     bool playing = false, actionsVisible = false;
     CircleButton lp { "LP" }, ed { "ED" }, rp { "RP" };
@@ -151,42 +178,18 @@ SampleGroupSelector::SampleGroupSelector()
 }
 SampleGroupSelector::~SampleGroupSelector() = default;
 
-void SampleGroupSelector::setSampleGroups(
-    const std::vector<PercussionSampleLibrary::SampleGroupInfo>& groups)
+void SampleGroupSelector::setSamples(
+    const std::vector<PercussionSampleLibrary::NumberedSample>& samples)
 {
     selectedCell = nullptr;
     keyboardSelectionPointer.reset();
     cells.clear();
     pages.clear();
-    groupPlaying.assign(groups.size(), false);
-    for (int i = 0; i < static_cast<int>(groups.size()); ++i)
+    groupPlaying.clear();
+    for (int i = 0; i < static_cast<int>(samples.size()); ++i)
     {
-        const auto& group = groups[static_cast<size_t>(i)];
-        auto found = std::find_if(cells.begin(), cells.end(), [&] (const auto& cell)
-        { return cell->sampleNumber == group.noteIndex; });
-        if (found == cells.end())
-        {
-            cells.push_back(std::make_unique<Cell>(*this, group.noteIndex));
-            found = cells.end() - 1;
-            addAndMakeVisible(**found);
-        }
-        auto& cell = **found;
-        cell.groups.push_back(i);
-        cell.auditionNotes.push_back(group.midiNote);
-        if (cell.editGroup < 0)
-            cell.editGroup = i;
-        if (cell.firstPitchGroup < 0 || group.pitchIndex < groups[static_cast<size_t>(cell.firstPitchGroup)].pitchIndex)
-            cell.firstPitchGroup = i;
-        if (cell.notes.isNotEmpty())
-            cell.notes += " / ";
-        cell.notes += juce::MidiMessage::getMidiNoteName(group.midiNote, true, true, 3);
-        if (group.hasDirectionalSamples)
-        {
-            cell.auditionNotes.push_back(group.downMidiNote);
-            cell.notes += " / " + juce::MidiMessage::getMidiNoteName(group.downMidiNote, true, true, 3);
-            if (cell.directionalGroup < 0)
-                cell.directionalGroup = i;
-        }
+        cells.push_back(std::make_unique<Cell>(*this, i, samples[static_cast<size_t>(i)].number));
+        addAndMakeVisible(*cells.back());
     }
     const int count = (static_cast<int>(cells.size()) + pageSize - 1) / pageSize;
     for (int i = 0; i < count; ++i)
@@ -197,6 +200,45 @@ void SampleGroupSelector::setSampleGroups(
         pages.push_back(std::move(button));
     }
     selectPage(0);
+}
+
+void SampleGroupSelector::updateMidiNotes(const std::vector<PercussionSampleLibrary::MappedSampleGroup>& groups)
+{
+    groupPlaying.assign(groups.size(), false);
+    for (auto& cell : cells)
+        cell->groups.clear();
+    for (int i = 0; i < static_cast<int>(groups.size()); ++i)
+        cells[static_cast<size_t>(groups[static_cast<size_t>(i)].slot)]->groups.push_back(i);
+
+    for (auto& cell : cells)
+    {
+        cell->notes.clear();
+        cell->auditionNotes.clear();
+        cell->nextAudition = 0;
+        cell->directionalGroup = -1;
+        cell->firstPitchGroup = cell->groups.empty() ? -1 : cell->groups.front();
+        cell->editGroup = cell->firstPitchGroup;
+        const auto appendNote = [&cell] (int note)
+        {
+            if (cell->notes.isNotEmpty())
+                cell->notes += " / ";
+            cell->notes += juce::MidiMessage::getMidiNoteName(note, true, true, 3);
+            cell->auditionNotes.push_back(note);
+        };
+        for (int index : cell->groups)
+        {
+            const auto& group = groups[static_cast<size_t>(index)];
+            appendNote(group.midiNote);
+            if (group.isDirectional())
+            {
+                appendNote(group.downMidiNote);
+                if (cell->directionalGroup < 0)
+                    cell->directionalGroup = index;
+            }
+        }
+        cell->repaint();
+    }
+    refreshActivity();
 }
 
 void SampleGroupSelector::selectPage(int page)
@@ -325,4 +367,242 @@ void SampleGroupSelector::resized()
     for (int i = 0; i < static_cast<int>(pages.size()); ++i)
         pages[static_cast<size_t>(i)]->setBounds((getWidth() - total) / 2 + i * (lineWidth + pageGap),
                                                 getHeight() - 20, lineWidth, 20);
+}
+
+class SampleReplacementPicker::Cell final : public juce::Button
+{
+public:
+    Cell(SampleReplacementPicker& owner, int index, const juce::String& name)
+        : Button(name), picker(owner), sampleIndex(index)
+    {
+        setTooltip(name);
+    }
+
+    void mouseDown(const juce::MouseEvent& event) override
+    {
+        Button::mouseDown(event);
+        if (event.mods.isLeftButtonDown() && isDown() && picker.onPreviewPress)
+            heldPreview = picker.onPreviewPress(sampleIndex);
+    }
+
+    void mouseUp(const juce::MouseEvent& event) override
+    {
+        const auto hold = std::exchange(heldPreview, 0);
+        if (hold != 0 && picker.onPreviewRelease)
+            picker.onPreviewRelease(hold);
+        previewedOnPress = hold != 0;
+        const juce::Component::SafePointer<Cell> safeThis(this);
+        Button::mouseUp(event);
+        if (safeThis != nullptr)
+            safeThis->previewedOnPress = false;
+    }
+
+    void clicked() override { picker.choose(sampleIndex, previewedOnPress); }
+
+    void paintButton(juce::Graphics& g, bool, bool) override
+    {
+        auto bounds = getLocalBounds();
+        const bool selected = getToggleState();
+        g.setColour(juce::Colour(0xff707070));
+        g.drawRect(bounds);
+
+        if (selected)
+        {
+            auto iconArea = bounds.removeFromRight(34);
+            g.setColour(juce::Colours::black);
+            g.drawRect(getLocalBounds(), 2);
+            g.fillRect(iconArea.getX(), 0, 1, iconArea.getHeight());
+
+            const auto centre = iconArea.getCentre().toFloat();
+            juce::Path arrows;
+            arrows.startNewSubPath(centre.x - 8.0f, centre.y - 2.0f);
+            arrows.cubicTo(centre.x - 6.0f, centre.y - 10.0f, centre.x + 4.0f, centre.y - 10.0f,
+                           centre.x + 8.0f, centre.y - 2.0f);
+            arrows.startNewSubPath(centre.x + 8.0f, centre.y + 2.0f);
+            arrows.cubicTo(centre.x + 6.0f, centre.y + 10.0f, centre.x - 4.0f, centre.y + 10.0f,
+                           centre.x - 8.0f, centre.y + 2.0f);
+            arrows.startNewSubPath(centre.x + 8.0f, centre.y - 8.0f);
+            arrows.lineTo(centre.x + 8.0f, centre.y - 2.0f);
+            arrows.lineTo(centre.x + 2.0f, centre.y - 2.0f);
+            arrows.startNewSubPath(centre.x - 8.0f, centre.y + 8.0f);
+            arrows.lineTo(centre.x - 8.0f, centre.y + 2.0f);
+            arrows.lineTo(centre.x - 2.0f, centre.y + 2.0f);
+            g.strokePath(arrows, juce::PathStrokeType(1.8f));
+        }
+
+        g.setColour(playing ? active : selected ? juce::Colours::black : juce::Colour(0xff707070));
+        g.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
+        g.drawText(getName(), bounds.reduced(8, 0), juce::Justification::centred, true);
+    }
+
+    bool playing = false;
+
+private:
+    SampleReplacementPicker& picker;
+    int sampleIndex;
+    uint32_t heldPreview = 0;
+    bool previewedOnPress = false;
+};
+
+class SampleReplacementPicker::ToolbarButton final : public juce::Button
+{
+public:
+    enum class Icon { search, filter, close };
+
+    ToolbarButton(const juce::String& name, Icon kind) : Button(name), icon(kind)
+    {
+        setTooltip(name);
+    }
+
+    void paintButton(juce::Graphics& g, bool, bool) override
+    {
+        auto bounds = getLocalBounds();
+        g.setColour(juce::Colours::black);
+        if (icon != Icon::close)
+            g.drawRect(bounds, 2);
+
+        if (icon == Icon::search)
+        {
+            auto iconArea = bounds.removeFromRight(bounds.getHeight() + 8);
+            const auto centre = iconArea.getCentre().toFloat();
+            g.drawEllipse(centre.x - 9.0f, centre.y - 9.0f, 13.0f, 13.0f, 2.0f);
+            g.drawLine(centre.x + 2.0f, centre.y + 2.0f, centre.x + 10.0f, centre.y + 10.0f, 2.0f);
+            g.setFont(juce::Font(juce::FontOptions(20.0f, juce::Font::bold)));
+            g.drawText("SEARCH", bounds.withTrimmedLeft(16), juce::Justification::centredLeft);
+        }
+        else if (icon == Icon::filter)
+        {
+            const auto centre = bounds.getCentre().toFloat();
+            juce::Path funnel;
+            funnel.startNewSubPath(centre.x - 11.0f, centre.y - 11.0f);
+            funnel.lineTo(centre.x + 11.0f, centre.y - 11.0f);
+            funnel.lineTo(centre.x + 3.0f, centre.y + 1.0f);
+            funnel.lineTo(centre.x + 3.0f, centre.y + 11.0f);
+            funnel.lineTo(centre.x - 3.0f, centre.y + 11.0f);
+            funnel.lineTo(centre.x - 3.0f, centre.y + 1.0f);
+            funnel.closeSubPath();
+            g.fillPath(funnel);
+        }
+        else
+        {
+            const auto centre = bounds.getCentre().toFloat();
+            g.setColour(juce::Colour(0xff707070));
+            g.drawLine(centre.x - 15.0f, centre.y - 15.0f, centre.x + 15.0f, centre.y + 15.0f, 3.0f);
+            g.drawLine(centre.x + 15.0f, centre.y - 15.0f, centre.x - 15.0f, centre.y + 15.0f, 3.0f);
+        }
+    }
+
+private:
+    Icon icon;
+};
+
+SampleReplacementPicker::SampleReplacementPicker()
+    : search(std::make_unique<ToolbarButton>("Search samples", ToolbarButton::Icon::search)),
+      filter(std::make_unique<ToolbarButton>("Filter samples", ToolbarButton::Icon::filter)),
+      close(std::make_unique<ToolbarButton>("Close sample picker", ToolbarButton::Icon::close))
+{
+    setName("Replace sample");
+    setOpaque(true);
+    setWantsKeyboardFocus(true);
+    viewport.setViewedComponent(&grid, false);
+    viewport.setScrollBarsShown(true, false);
+    viewport.setScrollBarThickness(12);
+    viewport.getVerticalScrollBar().setColour(juce::ScrollBar::thumbColourId,
+                                              juce::Colours::black.withAlpha(0.27f));
+    addAndMakeVisible(viewport);
+    for (auto* button : { search.get(), filter.get(), close.get() })
+        addAndMakeVisible(*button);
+    close->onClick = [this] { if (onClose) onClose(); };
+}
+
+SampleReplacementPicker::~SampleReplacementPicker() = default;
+
+void SampleReplacementPicker::setSamples(const juce::StringArray& names)
+{
+    selected = -1;
+    cells.clear();
+    for (int i = 0; i < names.size(); ++i)
+    {
+        auto cell = std::make_unique<Cell>(*this, i, names[i]);
+        grid.addAndMakeVisible(*cell);
+        cells.push_back(std::move(cell));
+    }
+    layoutCells();
+}
+
+void SampleReplacementPicker::choose(int index, bool previewedOnPress)
+{
+    if (selected == index)
+    {
+        if (onConfirm)
+            onConfirm(index);
+        return;
+    }
+
+    if (selected >= 0)
+        cells[static_cast<size_t>(selected)]->setToggleState(false, juce::dontSendNotification);
+    selected = index;
+    cells[static_cast<size_t>(selected)]->setToggleState(true, juce::dontSendNotification);
+    if (!previewedOnPress && onPreview)
+        onPreview(index);
+}
+
+void SampleReplacementPicker::resetSelection()
+{
+    if (selected >= 0)
+        cells[static_cast<size_t>(selected)]->setToggleState(false, juce::dontSendNotification);
+    selected = -1;
+    viewport.setViewPosition(0, 0);
+}
+
+void SampleReplacementPicker::setSamplePlaying(int index, bool playing)
+{
+    auto& cell = *cells[static_cast<size_t>(index)];
+    if (std::exchange(cell.playing, playing) != playing)
+        cell.repaint();
+}
+
+void SampleReplacementPicker::paint(juce::Graphics& g)
+{
+    g.fillAll(juce::Colour(0xffd9d9d9));
+}
+
+void SampleReplacementPicker::resized()
+{
+    auto bounds = getLocalBounds().reduced(14, 16);
+    auto toolbar = bounds.removeFromTop(46);
+    close->setBounds(toolbar.removeFromRight(46));
+    search->setBounds(toolbar.removeFromLeft(toolbar.getWidth() * 57 / 100));
+    toolbar.removeFromLeft(14);
+    filter->setBounds(toolbar.removeFromLeft(66));
+    bounds.removeFromTop(24);
+    viewport.setBounds(bounds);
+    layoutCells();
+}
+
+void SampleReplacementPicker::layoutCells()
+{
+    constexpr int rowHeight = 45;
+    const int count = static_cast<int>(cells.size());
+    const int height = (count + columns - 1) / columns * rowHeight;
+    const int width = juce::jmax(0, viewport.getWidth() - (height > viewport.getHeight()
+        ? viewport.getScrollBarThickness() + 8 : 0));
+    grid.setSize(width, height);
+    for (int i = 0; i < count; ++i)
+    {
+        const int col = i % columns;
+        const int left = col * width / columns;
+        cells[static_cast<size_t>(i)]->setBounds(left, i / columns * rowHeight,
+                                                (col + 1) * width / columns - left, rowHeight);
+    }
+}
+
+bool SampleReplacementPicker::keyPressed(const juce::KeyPress& key)
+{
+    if (key.getKeyCode() == juce::KeyPress::escapeKey && onClose)
+    {
+        onClose();
+        return true;
+    }
+    return false;
 }

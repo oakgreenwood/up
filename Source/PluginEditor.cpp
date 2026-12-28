@@ -4,11 +4,9 @@
 #include "UI/BinaryImageLoader.h"
 #include "UI/CustomLookAndFeel.h"
 #include "UI/InputRoutingGuide.h"
+#include "UI/NoisePanel.h"
 #if JUCE_MAC
 #include "UI/TrackpadPlayView.h"
-#if JUCE_DEBUG
-#include <os/log.h>
-#endif
 #endif
 
 #include <algorithm>
@@ -18,26 +16,63 @@
 
 namespace
 {
+constexpr int editorWidth = 1320;
+constexpr int editorHeight = 670;
+constexpr int defaultZoomPercent = 100;
+constexpr std::array<int, 5> zoomPresets { 70, 85, 100, 115, 130 };
+const juce::Colour editorBackground(0xffcdd0c3);
 constexpr int editorPadding = 18;
 constexpr int sectionGap = 30;
-constexpr int uploadNoiseItemId = -1; // UI action, outside the positive source IDs.
 constexpr float touchpadCentreProportion = 0.45f;
 constexpr float touchpadCentreInset = (1.0f - touchpadCentreProportion) * 0.5f;
 constexpr double touchpadHitIntervalMs = 30.0;
 constexpr int editorRefreshTimerId = 1;
 constexpr int shakeFallbackTimerId = 2;
+constexpr int triggerHighlightTimerId = 3;
 
-#if JUCE_DEBUG
-void logInputControl(const juce::String& line)
+juce::File editorZoomFile()
 {
-#if JUCE_MAC
-    static const auto log = os_log_create("audio.ulichperc", "input-control");
-    os_log(log, "%{public}s", line.toRawUTF8());
-#else
-    DBG("INPUT CONTROL " + line);
-#endif
+    auto folder = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+   #if JUCE_MAC
+    folder = folder.getChildFile("Application Support");
+   #endif
+    return folder.getChildFile("shroomnoise/ulichpercs/editor-zoom.txt");
 }
-#endif
+
+int loadEditorZoom()
+{
+    auto stream = editorZoomFile().createInputStream();
+    if (stream == nullptr || stream->getTotalLength() > 16)
+        return defaultZoomPercent;
+
+    const auto value = stream->readEntireStreamAsString().trim();
+    for (const auto percent : zoomPresets)
+        if (value == juce::String(percent))
+            return percent;
+
+    return defaultZoomPercent;
+}
+
+void saveEditorZoom(int percent)
+{
+    const auto file = editorZoomFile();
+    if (file.getParentDirectory().createDirectory().failed())
+        return;
+
+    // Replace the whole preference so other host processes can read it
+    // while a choice is being saved.
+    juce::TemporaryFile temporary(file, juce::TemporaryFile::useHiddenFile);
+    {
+        juce::FileOutputStream stream(temporary.getFile());
+        if (!stream.openedOk() || !stream.writeText(juce::String(percent), false, false, nullptr))
+            return;
+
+        stream.flush();
+        if (stream.getStatus().failed())
+            return;
+    }
+    temporary.overwriteTargetFileWithTemporary();
+}
 
 bool supportsAbletonMidiInsertion()
 {
@@ -46,23 +81,6 @@ bool supportsAbletonMidiInsertion()
         && (host.type == juce::PluginHostType::AbletonLive11
             || host.type == juce::PluginHostType::AbletonLiveGeneric);
 }
-
-class NoisePanelSurface final : public juce::Component
-{
-public:
-    NoisePanelSurface()
-    {
-        setInterceptsMouseClicks(false, false);
-    }
-
-    void paint(juce::Graphics& g) override
-    {
-        g.setColour(juce::Colours::black);
-        g.setFont(juce::Font(juce::FontOptions(28.0f, juce::Font::bold)));
-        g.drawText("NOISE RYTHM", 0, 0, getWidth(), 42, juce::Justification::centredLeft);
-        g.drawRect(getLocalBounds().withTrimmedTop(48).toFloat().reduced(1.0f), 2.0f);
-    }
-};
 
 class SampleEffectsModalSurface final : public juce::Component
 {
@@ -102,248 +120,6 @@ public:
     }
 };
 
-int getArrowDirection(const juce::KeyPress& key)
-{
-    // Only Shift changes the step. Leave command/control/alt shortcuts alone
-    // on every platform, including where JUCE aliases Command to Control.
-    if (key.getModifiers().withoutFlags(juce::ModifierKeys::shiftModifier)
-            .isAnyModifierKeyDown())
-        return 0;
-
-    const int code = key.getKeyCode();
-    if (code == juce::KeyPress::upKey || code == juce::KeyPress::rightKey)
-        return 1;
-    if (code == juce::KeyPress::downKey || code == juce::KeyPress::leftKey)
-        return -1;
-    return 0;
-}
-
-bool nudgeSliderFromArrow(juce::Slider& slider,
-                          const juce::KeyPress& key,
-                          double valueBeforeNudge)
-{
-    const int direction = getArrowDirection(key);
-    const double interval = slider.getInterval() > 0.0
-        ? slider.getInterval() : slider.getRange().getLength() * 0.01;
-    if (direction == 0 || interval <= 0.0)
-        return false;
-
-    const juce::Slider::ScopedDragNotification gesture(slider);
-    const double multiplier = key.getModifiers().isShiftDown() ? 10.0 : 1.0;
-    slider.setValue(valueBeforeNudge + direction * interval * multiplier,
-                    juce::sendNotificationSync);
-    return true;
-}
-
-bool normaliseSignedDecimalInput(const juce::String& text,
-                                 const juce::String& displaySuffix,
-                                 juce::String& normalised)
-{
-    const bool hasDisplaySuffix = displaySuffix.isNotEmpty() && text.endsWith(displaySuffix);
-    const auto numericText = hasDisplaySuffix
-        ? text.dropLastCharacters(displaySuffix.length())
-        : text;
-
-    int index = 0;
-    if (numericText.startsWithChar('+') || numericText.startsWithChar('-'))
-        ++index;
-
-    int integerDigits = 0;
-    int decimalPoint = -1;
-
-    for (; index < numericText.length(); ++index)
-    {
-        const auto character = numericText[index];
-        if (character >= '0' && character <= '9')
-        {
-            if (decimalPoint < 0)
-                ++integerDigits;
-            continue;
-        }
-
-        if (character == '.' && decimalPoint < 0 && integerDigits > 0)
-        {
-            decimalPoint = index;
-            continue;
-        }
-
-        return false;
-    }
-
-    // Validate the entire text before dropping excess fractional digits, so a
-    // malformed paste never becomes a different, apparently valid number.
-    normalised = decimalPoint < 0
-        ? numericText
-        : numericText.substring(0, decimalPoint + 2);
-    if (hasDisplaySuffix)
-        normalised += displaySuffix;
-    return normalised.length() <= 16;
-}
-
-bool parseSignedDecimalInput(const juce::String& text,
-                             const juce::String& displaySuffix,
-                             double& parsedValue)
-{
-    juce::String normalised;
-    if (!normaliseSignedDecimalInput(text, displaySuffix, normalised))
-        return false;
-
-    if (displaySuffix.isNotEmpty() && normalised.endsWith(displaySuffix))
-        normalised = normalised.dropLastCharacters(displaySuffix.length());
-
-    if (normalised.isEmpty() || normalised == "+" || normalised == "-"
-        || normalised.endsWithChar('.'))
-        return false;
-
-    parsedValue = normalised.getDoubleValue();
-    return std::isfinite(parsedValue);
-}
-
-bool normalisePercentageInput(const juce::String& text, juce::String& normalised)
-{
-    if (text.length() > 16)
-        return false;
-
-    const bool hasSuffix = text.endsWithChar('%');
-    const auto numericText = hasSuffix ? text.dropLastCharacters(1) : text;
-
-    int percentage = 0;
-    for (int index = 0; index < numericText.length(); ++index)
-    {
-        const auto character = numericText[index];
-        if (character < '0' || character > '9')
-            return false;
-
-        // Check each digit before the accumulator can overflow on a long paste.
-        percentage = percentage * 10 + static_cast<int>(character - '0');
-        if (percentage > 100)
-            return false;
-    }
-
-    normalised = numericText + (hasSuffix ? "%" : "");
-    return true;
-}
-
-bool parsePercentageInput(const juce::String& text, double& parsedValue)
-{
-    juce::String normalised;
-    if (!normalisePercentageInput(text, normalised))
-        return false;
-
-    if (normalised.endsWithChar('%'))
-        normalised = normalised.dropLastCharacters(1);
-
-    if (normalised.isEmpty())
-        return false;
-
-    parsedValue = normalised.getDoubleValue();
-    return std::isfinite(parsedValue) && parsedValue >= 0.0 && parsedValue <= 100.0;
-}
-
-bool normalisePanoramaInput(const juce::String& text, juce::String& normalised)
-{
-    if (text.length() > 16)
-        return false;
-
-    normalised = text.toUpperCase();
-    if (normalised == "C")
-        return true;
-
-    const bool hasDirection = normalised.endsWithChar('L') || normalised.endsWithChar('R');
-    const auto numericText = hasDirection ? normalised.dropLastCharacters(1) : normalised;
-    const bool hasSign = numericText.startsWithChar('-') || numericText.startsWithChar('+');
-    if (hasDirection && hasSign)
-        return false;
-
-    int magnitude = 0;
-    for (int index = hasSign ? 1 : 0; index < numericText.length(); ++index)
-    {
-        const auto character = numericText[index];
-        if (character < '0' || character > '9')
-            return false;
-
-        magnitude = magnitude * 10 + static_cast<int>(character - '0');
-        if (magnitude > static_cast<int>(PluginParameters::samplePanMaximum))
-            return false;
-    }
-
-    // Empty text, a sign or a direction alone can occur during an edit.
-    return true;
-}
-
-bool parsePanoramaInput(const juce::String& text, double& parsedValue)
-{
-    juce::String normalised;
-    if (!normalisePanoramaInput(text, normalised))
-        return false;
-    if (normalised == "C")
-    {
-        parsedValue = 0.0;
-        return true;
-    }
-
-    const bool isLeft = normalised.endsWithChar('L');
-    if (isLeft || normalised.endsWithChar('R'))
-        normalised = normalised.dropLastCharacters(1);
-    if (normalised.isEmpty() || normalised == "-" || normalised == "+")
-        return false;
-
-    parsedValue = normalised.getDoubleValue() * (isLeft ? -1.0 : 1.0);
-    return true;
-}
-
-class NumericTextEditor final : public juce::TextEditor
-{
-public:
-    NumericTextEditor(const juce::String& name,
-                      NumericValueInput::Validation inputValidation,
-                      const juce::String& suffix,
-                      juce::Slider& controlledSlider)
-        : juce::TextEditor(name),
-          validation(inputValidation),
-          displaySuffix(suffix),
-          slider(controlledSlider) {}
-
-    void insertTextAtCaret(const juce::String& insertion) override
-    {
-        const auto currentText = getText();
-        const auto selection = getHighlightedRegion();
-        const auto candidate = currentText.replaceSection(selection.getStart(),
-                                                          selection.getLength(), insertion);
-        juce::String normalised;
-        const bool isValid = validation == NumericValueInput::Validation::percentage
-            ? normalisePercentageInput(candidate, normalised)
-            : (validation == NumericValueInput::Validation::panorama
-                ? normalisePanoramaInput(candidate, normalised)
-                : normaliseSignedDecimalInput(candidate, displaySuffix, normalised));
-        if (!isValid || normalised == currentText)
-            return;
-
-        // Keep the original selection on rejection. For accepted edits, replace
-        // the suffix through JUCE's normal insertion path to retain undo/redo.
-        const int caret = juce::jmin(selection.getStart() + insertion.length(), normalised.length());
-        setHighlightedRegion({ selection.getStart(), currentText.length() });
-        juce::TextEditor::insertTextAtCaret(normalised.substring(selection.getStart()));
-        setCaretPosition(caret);
-    }
-
-    bool keyPressed(const juce::KeyPress& key) override
-    {
-        const double valueBeforeNudge = slider.getValueFromText(getText());
-        if (!nudgeSliderFromArrow(slider, key, valueBeforeNudge))
-            return juce::TextEditor::keyPressed(key);
-
-        setText(slider.getTextFromValue(slider.getValue()), false);
-        setHighlightedRegion({ 0, getText().length() });
-        return true;
-    }
-
-private:
-    const NumericValueInput::Validation validation;
-    const juce::String displaySuffix;
-    juce::Slider& slider;
-};
-
 void configureKnobLabel(juce::Label& label, const juce::String& text)
 {
     label.setText(text, juce::dontSendNotification);
@@ -352,86 +128,15 @@ void configureKnobLabel(juce::Label& label, const juce::String& text)
     label.setFont(juce::Font(juce::FontOptions(15.0f)));
     label.setInterceptsMouseClicks(false, false);
 }
-
-void configureSignedDecimalValueInput(juce::Slider& slider, const juce::String& displaySuffix)
-{
-    // SliderAttachment replaces these functions, so configure them after binding.
-    slider.setNumDecimalPlacesToDisplay(1);
-    slider.textFromValueFunction = [displaySuffix] (double value)
-    {
-        if (std::abs(value) < 0.05)
-            value = 0.0;
-
-        return juce::String(value >= 0.0 ? "+" : "")
-            + juce::String(value, 1) + displaySuffix;
-    };
-    auto* sliderPointer = &slider;
-    slider.valueFromTextFunction = [sliderPointer, displaySuffix] (const juce::String& text)
-    {
-        double value = 0.0;
-        return parseSignedDecimalInput(text, displaySuffix, value)
-            ? value
-            : sliderPointer->getValue();
-    };
-    slider.updateText();
-}
-
-void configurePercentageValueInput(juce::Slider& slider)
-{
-    slider.setNumDecimalPlacesToDisplay(0);
-    slider.textFromValueFunction = [] (double value)
-    {
-        const double percentage = juce::jlimit(0.0, 1.0, value) * 100.0;
-        return juce::String(percentage, 0) + "%";
-    };
-    auto* sliderPointer = &slider;
-    slider.valueFromTextFunction = [sliderPointer] (const juce::String& text)
-    {
-        double percentage = 0.0;
-        return parsePercentageInput(text, percentage)
-            ? percentage / 100.0
-            : sliderPointer->getValue();
-    };
-    slider.updateText();
-}
-
-void configurePanoramaValueInput(juce::Slider& slider)
-{
-    slider.setNumDecimalPlacesToDisplay(0);
-    slider.textFromValueFunction = [] (double value)
-    {
-        const int position = juce::roundToInt(juce::jlimit(
-            static_cast<double>(PluginParameters::samplePanMinimum),
-            static_cast<double>(PluginParameters::samplePanMaximum), value));
-        return position == 0 ? juce::String("C")
-                             : juce::String(std::abs(position)) + (position < 0 ? "L" : "R");
-    };
-    auto* sliderPointer = &slider;
-    slider.valueFromTextFunction = [sliderPointer] (const juce::String& text)
-    {
-        double position = 0.0;
-        return parsePanoramaInput(text, position) ? position : sliderPointer->getValue();
-    };
-    slider.updateText();
-}
-}
-
-bool KeyboardStepSlider::keyPressed(const juce::KeyPress& key)
-{
-    if (key.getModifiers().isShiftDown()
-        && nudgeSliderFromArrow(*this, key, getValue()))
-        return true;
-
-    return juce::Slider::keyPressed(key);
 }
 
 bool ImageKnobSlider::keyPressed(const juce::KeyPress& key)
 {
-    if (getArrowDirection(key) == 0)
+    if (SliderKeyboard::getArrowDirection(key) == 0)
         return juce::Slider::keyPressed(key);
 
     if (key.getModifiers().isShiftDown())
-        return nudgeSliderFromArrow(*this, key, getValue());
+        return SliderKeyboard::nudgeSliderFromArrow(*this, key, getValue());
 
     const juce::Slider::ScopedDragNotification gesture(*this);
     return juce::Slider::keyPressed(key);
@@ -469,197 +174,16 @@ void ImageKnobSlider::mouseUp(const juce::MouseEvent& event)
     dragAxis = ValueDragAxis::undecided;
 }
 
-NumericValueInput::NumericValueInput(juce::Slider& controlledSlider,
-                                     const juce::String& name,
-                                     Validation inputValidation,
-                                     const juce::String& suffix)
-    : juce::Label(name, {}),
-      slider(controlledSlider),
-      validation(inputValidation),
-      displaySuffix(suffix)
-{
-    setEditable(true, true, false);
-    setJustificationType(juce::Justification::centred);
-    setFont(juce::Font(juce::FontOptions(15.0f)));
-    setColour(juce::Label::textColourId, juce::Colours::black);
-    setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
-    setColour(juce::Label::outlineColourId, juce::Colours::transparentBlack);
-    setMouseCursor(juce::MouseCursor::UpDownLeftRightResizeCursor);
-    setKeyboardType(juce::TextInputTarget::decimalKeyboard);
-    slider.addListener(this);
-    refreshValue();
-}
-
-NumericValueInput::~NumericValueInput()
-{
-    endDrag();
-    slider.removeListener(this);
-}
-
-juce::TextEditor* NumericValueInput::createEditorComponent()
-{
-    auto editor = std::make_unique<NumericTextEditor>(getName(), validation, displaySuffix, slider);
-    editor->setFont(getFont());
-    editor->setJustification(juce::Justification::centred);
-    editor->setColour(juce::TextEditor::textColourId, juce::Colours::black);
-    editor->setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xffe6e6e6));
-    editor->setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff808080));
-    editor->setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::black);
-    editor->setColour(juce::TextEditor::highlightColourId, juce::Colours::transparentBlack);
-    editor->setColour(juce::TextEditor::highlightedTextColourId, juce::Colours::black);
-    editor->setCaretVisible(false);
-    // Label takes ownership of the editor returned by this JUCE factory hook.
-    return editor.release();
-}
-
-bool NumericValueInput::keyPressed(const juce::KeyPress& key)
-{
-    return nudgeSliderFromArrow(slider, key, slider.getValue())
-        || juce::Label::keyPressed(key);
-}
-
-void NumericValueInput::mouseDown(const juce::MouseEvent& event)
-{
-    canDrag = event.mods.isLeftButtonDown() && isEnabled() && !isBeingEdited();
-    dragStartValue = slider.getValue();
-    dragAxis = ValueDragAxis::undecided;
-}
-
-void NumericValueInput::mouseDrag(const juce::MouseEvent& event)
-{
-    if (!canDrag || !event.mods.isLeftButtonDown())
-        return;
-
-    if (!dragGesture.has_value())
-    {
-        const int horizontal = event.getDistanceFromDragStartX();
-        const int vertical = event.getDistanceFromDragStartY();
-        if (juce::jmax(std::abs(horizontal), std::abs(vertical)) < 3)
-            return;
-
-        dragAxis = std::abs(horizontal) > std::abs(vertical)
-            ? ValueDragAxis::horizontal : ValueDragAxis::vertical;
-        dragGesture.emplace(slider);
-        if (manualGestureParameter != nullptr)
-            manualGestureParameter->beginChangeGesture();
-    }
-
-    const int movement = dragAxis == ValueDragAxis::horizontal
-        ? event.getDistanceFromDragStartX() : -event.getDistanceFromDragStartY();
-    const double dragExtent = juce::jmax(1, slider.getMouseDragSensitivity());
-    const double proportion = juce::jlimit(0.0, 1.0,
-        slider.valueToProportionOfLength(dragStartValue)
-            + movement / dragExtent);
-    slider.setValue(slider.proportionOfLengthToValue(proportion), juce::sendNotificationSync);
-}
-
-void NumericValueInput::mouseUp(const juce::MouseEvent& event)
-{
-    const bool couldDrag = canDrag;
-    canDrag = false;
-    if (dragGesture.has_value())
-    {
-        endDrag();
-        return;
-    }
-
-    if (couldDrag && event.mouseWasDraggedSinceMouseDown()
-        && event.getDistanceFromDragStart() < 4
-        && contains(event.getPosition()) && !event.mods.isPopupMenu())
-    {
-        showEditor();
-        return;
-    }
-
-    juce::Label::mouseUp(event);
-}
-
-void NumericValueInput::visibilityChanged()
-{
-    if (!isShowing())
-        endDrag();
-}
-
-void NumericValueInput::textEditorReturnKeyPressed(juce::TextEditor& editor)
-{
-    commitEdit(editor.getText());
-}
-
-void NumericValueInput::textEditorEscapeKeyPressed(juce::TextEditor&)
-{
-    discardEdit();
-}
-
-void NumericValueInput::textEditorFocusLost(juce::TextEditor& editor)
-{
-    commitEdit(editor.getText());
-}
-
-void NumericValueInput::commitEdit(const juce::String& text)
-{
-    const bool textChanged = text != getText();
-    hideEditor(true);
-    // Merely opening and closing a field must not overwrite new automation.
-    if (textChanged)
-    {
-        const double value = slider.getNormalisableRange().snapToLegalValue(slider.getValueFromText(text));
-        if (value != slider.getValue())
-        {
-            const juce::Slider::ScopedDragNotification gesture(slider);
-            slider.setValue(value, juce::sendNotificationSync);
-        }
-    }
-    refreshValue();
-}
-
-void NumericValueInput::discardEdit()
-{
-    endDrag();
-    hideEditor(true);
-    refreshValue();
-}
-
-void NumericValueInput::endDrag()
-{
-    canDrag = false;
-    if (!dragGesture.has_value())
-        return;
-
-    if (manualGestureParameter != nullptr)
-        manualGestureParameter->endChangeGesture();
-    dragGesture.reset();
-    dragAxis = ValueDragAxis::undecided;
-}
-
-void NumericValueInput::refreshDisplay()
-{
-    if (!isBeingEdited())
-        refreshValue();
-}
-
-void NumericValueInput::sliderValueChanged(juce::Slider*)
-{
-    if (!isBeingEdited())
-        refreshValue();
-}
-
-void NumericValueInput::refreshValue()
-{
-    setText(slider.getTextFromValue(slider.getValue()), juce::dontSendNotification);
-}
-
 //==============================================================================
-AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAudioProcessor& p)
-    : AudioProcessorEditor (&p),
-      processorRef (p),
+PluginEditorContent::PluginEditorContent (AudioPluginAudioProcessor& p)
+    : processorRef (p),
       abletonMidiInsertSupported(supportsAbletonMidiInsertion()),
       inputControlMidi(p),
       equaliserEditor(p),
-      sampleWaveformEditor(p),
-      noiseWaveform(p)
+      sampleWaveformEditor(p)
 {
     juce::ignoreUnused (processorRef);
-    setSize (1320, 670);
+    setSize(editorWidth, editorHeight);
     setWantsKeyboardFocus(true);
 
     customLNF = std::make_unique<CustomLookAndFeel>();
@@ -712,112 +236,9 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     addAndMakeVisible(ottLabel);
     configureKnobLabel(ottLabel, "OTT");
 
-    noisePanelSurface = std::make_unique<NoisePanelSurface>();
-    addAndMakeVisible(*noisePanelSurface);
-
-    const auto configureNoiseCaption = [this] (juce::Label& label, const char* text)
-    {
-        addAndMakeVisible(label);
-        label.setText(text, juce::dontSendNotification);
-        label.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
-        label.setColour(juce::Label::textColourId, PluginUI::noiseCaptionColour);
-        label.setJustificationType(juce::Justification::centredLeft);
-        label.setBorderSize(juce::BorderSize<int>(0));
-    };
-    configureNoiseCaption(noiseSourceLabel, "SOURCE");
-    configureNoiseCaption(noiseTriggerLabel, "TRIGGER");
-    configureNoiseCaption(noiseLabel, "VOLUME");
-    configureNoiseCaption(noiseModulationLabel, "PUMP");
-    configureNoiseCaption(noiseFollowLabel, "FOLLOW");
-    noiseFollowLabel.setJustificationType(juce::Justification::centredRight);
-    addAndMakeVisible(noiseWaveform);
-
-    addAndMakeVisible(noiseSourceSelector);
-    noiseSourceSelector.setName("Noise source");
-    noiseSourceSelector.setComponentID(PluginUI::noiseSourceSelectorId);
-    noiseSourceSelector.setLookAndFeel(customLNF.get());
-    displayedNoiseRevision = processorRef.getNoiseImportRevision();
-    displayedNoiseNames = processorRef.getAvailableNoiseNames();
-    noiseSourceSelector.addItem("Upload file", uploadNoiseItemId);
-    for (int i = 0; i < displayedNoiseNames.size(); ++i)
-        if (displayedNoiseNames[i].isNotEmpty())
-            noiseSourceSelector.addItem(displayedNoiseNames[i], i + 1);
-    noiseSourceSelector.setColour(juce::ComboBox::backgroundColourId, juce::Colours::transparentBlack);
-    noiseSourceSelector.setColour(juce::ComboBox::textColourId, juce::Colours::black);
-    noiseSourceSelector.setColour(juce::ComboBox::outlineColourId, juce::Colours::transparentBlack);
-    noiseSourceSelector.setColour(juce::ComboBox::arrowColourId, juce::Colours::black);
-    // Entries can be sparse while imports load/fail. Use stable item IDs,
-    // rather than ComboBoxAttachment's item-count-based normalization.
-    noiseSourceAttachment = std::make_unique<juce::ParameterAttachment>(
-        *processorRef.parameters.getParameter(PluginParameters::noiseSourceId),
-        [this] (float value)
-        {
-            noiseSourceSelector.setSelectedId(juce::roundToInt(value) + 1, juce::dontSendNotification);
-        });
-    noiseSourceSelector.onChange = [this]
-    {
-        const int id = noiseSourceSelector.getSelectedId();
-        if (id == uploadNoiseItemId)
-        {
-            // Keep the current source selected, including if the picker is cancelled.
-            noiseSourceAttachment->sendInitialUpdate();
-            openNoiseFileChooser();
-        }
-        else if (id > 0)
-            noiseSourceAttachment->setValueAsCompleteGesture(static_cast<float>(id - 1));
-    };
-    noiseSourceAttachment->sendInitialUpdate();
-
-    addAndMakeVisible(noiseGainSlider);
-    noiseGainSlider.setName("Noise gain");
-    noiseGainSlider.setComponentID(PluginUI::noiseGainSliderId);
-    noiseGainSlider.setLookAndFeel(customLNF.get());
-    noiseGainSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    noiseGainSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    noiseGainSlider.setDoubleClickReturnValue(true, PluginParameters::noiseGainDbSilence);
-    noiseGainSlider.setPopupDisplayEnabled(true, true, this);
-    noiseGainSlider.setColour(juce::Slider::thumbColourId, juce::Colours::black);
-    noiseGainSlider.setColour(juce::Slider::trackColourId, juce::Colours::black);
-    noiseGainSlider.setColour(juce::Slider::backgroundColourId, juce::Colour(0xffdddddd));
-    bindSliderToParameter(noiseGainSlider, PluginParameters::noiseGainDbId, noiseGainAttachment);
-    noiseGainSlider.setTextValueSuffix(" dB");
-
-    addAndMakeVisible(noiseTriggerSelector);
-    noiseTriggerSelector.setName("Noise trigger");
-    noiseTriggerSelector.setComponentID(PluginUI::noiseTriggerSelectorId);
-    noiseTriggerSelector.setLookAndFeel(customLNF.get());
-    noiseTriggerSelector.setTooltip("Samples whose audio controls the noise envelope.");
-    noiseTriggerSelector.addItemList(PluginParameters::getNoiseTriggerNames(), 1);
-    noiseTriggerSelector.setColour(juce::ComboBox::backgroundColourId, juce::Colours::transparentBlack);
-    noiseTriggerSelector.setColour(juce::ComboBox::textColourId, juce::Colours::black);
-    noiseTriggerSelector.setColour(juce::ComboBox::outlineColourId, juce::Colours::transparentBlack);
-    noiseTriggerSelector.setColour(juce::ComboBox::arrowColourId, juce::Colours::black);
-    noiseTriggerAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        processorRef.parameters, PluginParameters::noiseTriggerId, noiseTriggerSelector);
-
-    addAndMakeVisible(noiseModulationSlider);
-    noiseModulationSlider.setName("Noise pump / follow");
-    noiseModulationSlider.setComponentID(PluginUI::noiseModulationSliderId);
-    noiseModulationSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    noiseModulationSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    noiseModulationSlider.setLookAndFeel(customLNF.get());
-    noiseModulationSlider.setDoubleClickReturnValue(true, 0.0);
-    noiseModulationSlider.setTooltip("Left: pump. Centre: unchanged. Right: lower background noise; trigger boost reaches maximum early.");
-    bindSliderToParameter(noiseModulationSlider, PluginParameters::noiseModulationId, noiseModulationAttachment);
-
-    addAndMakeVisible(noiseReleaseSlider);
-    noiseReleaseSlider.setName("Noise release");
-    noiseReleaseSlider.setComponentID(PluginUI::noiseReleaseSliderId);
-    noiseReleaseSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    noiseReleaseSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    noiseReleaseSlider.setLookAndFeel(customLNF.get());
-    noiseReleaseSlider.setDoubleClickReturnValue(true, PluginParameters::noiseReleaseMsDefault);
-    noiseReleaseSlider.setPopupDisplayEnabled(true, true, this);
-    bindSliderToParameter(noiseReleaseSlider, PluginParameters::noiseReleaseMsId, noiseReleaseAttachment);
-    noiseReleaseSlider.textFromValueFunction = [] (double value) { return juce::String(value, 0) + " ms"; };
-    noiseReleaseSlider.updateText();
-    addAndMakeVisible(noiseReleaseLabel);
-    configureNoiseCaption(noiseReleaseLabel, "RELEASE");
+    noisePanel = std::make_unique<NoisePanel>(processorRef, *customLNF, *this);
+    noisePanel->onUpload = [this] { openNoiseFileChooser(); };
+    addAndMakeVisible(*noisePanel);
 
     sampleEffectsModalSurface = std::make_unique<SampleEffectsModalSurface>();
     addAndMakeVisible(*sampleEffectsModalSurface);
@@ -854,7 +275,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     shakeLooseSlider.valueFromTextFunction = [this] (const juce::String& text)
     {
         double value = 0.0;
-        return parseSignedDecimalInput(text, shakeLooseSlider.getTextValueSuffix(), value)
+        return NumericInput::parseSignedDecimalInput(text, shakeLooseSlider.getTextValueSuffix(), value)
             ? value : shakeLooseSlider.getValue();
     };
     addChildComponent(shakeLooseLabel);
@@ -920,7 +341,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     sampleGainSlider.setDoubleClickReturnValue(true, PluginParameters::sampleGainDbDefault);
     sampleGainSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(sampleGainSlider, PluginParameters::sampleGainDbId, sampleGainAttachment, &sampleGainLabel);
-    configureSignedDecimalValueInput(sampleGainSlider, " dB");
+    NumericInput::configureSignedDecimalValueInput(sampleGainSlider, " dB");
     sampleGainValueInput.discardEdit();
     addAndMakeVisible(sampleGainValueInput);
 
@@ -935,7 +356,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     samplePunchSlider.setDoubleClickReturnValue(true, PluginParameters::samplePunchDefault);
     samplePunchSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(samplePunchSlider, PluginParameters::samplePunchId, samplePunchAttachment, &samplePunchLabel);
-    configurePercentageValueInput(samplePunchSlider);
+    NumericInput::configurePercentageValueInput(samplePunchSlider);
     samplePunchValueInput.discardEdit();
     addAndMakeVisible(samplePunchValueInput);
 
@@ -950,7 +371,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     samplePitchSlider.setDoubleClickReturnValue(true, PluginParameters::samplePitchSemitonesDefault);
     samplePitchSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(samplePitchSlider, PluginParameters::samplePitchSemitonesId, samplePitchAttachment, &samplePitchLabel);
-    configureSignedDecimalValueInput(samplePitchSlider, " st");
+    NumericInput::configureSignedDecimalValueInput(samplePitchSlider, " st");
     samplePitchValueInput.discardEdit();
     addAndMakeVisible(samplePitchValueInput);
 
@@ -965,7 +386,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     sampleFormantSlider.setDoubleClickReturnValue(true, PluginParameters::sampleFormantSemitonesDefault);
     sampleFormantSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(sampleFormantSlider, PluginParameters::sampleFormantSemitonesId, sampleFormantAttachment, &sampleFormantLabel);
-    configureSignedDecimalValueInput(sampleFormantSlider, " st");
+    NumericInput::configureSignedDecimalValueInput(sampleFormantSlider, " st");
     sampleFormantValueInput.discardEdit();
     addAndMakeVisible(sampleFormantValueInput);
 
@@ -980,7 +401,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     sampleMonoSlider.setDoubleClickReturnValue(true, PluginParameters::sampleMonoAmountDefault);
     sampleMonoSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(sampleMonoSlider, PluginParameters::sampleMonoAmountId, sampleMonoAttachment, &sampleMonoLabel);
-    configurePercentageValueInput(sampleMonoSlider);
+    NumericInput::configurePercentageValueInput(sampleMonoSlider);
     sampleMonoValueInput.discardEdit();
     addAndMakeVisible(sampleMonoValueInput);
 
@@ -995,7 +416,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     samplePanSlider.setDoubleClickReturnValue(true, PluginParameters::samplePanDefault);
     samplePanSlider.setMouseDragSensitivity(150);
     bindSliderToParameter(samplePanSlider, PluginParameters::samplePanId, samplePanAttachment, &samplePanLabel);
-    configurePanoramaValueInput(samplePanSlider);
+    NumericInput::configurePanoramaValueInput(samplePanSlider);
     samplePanValueInput.discardEdit();
     addAndMakeVisible(samplePanValueInput);
 
@@ -1052,7 +473,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
         slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
         slider.setMouseDragSensitivity(150);
         bindSliderToParameter(slider, parameterId, attachment);
-        configureSignedDecimalValueInput(slider, " ms");
+        NumericInput::configureSignedDecimalValueInput(slider, " ms");
         slider.textFromValueFunction = [] (double value)
         {
             return juce::String(value, 0) + " ms";
@@ -1075,7 +496,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
         slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
         slider.setMouseDragSensitivity(150);
         slider.setRange(0.0, 1.0, 1.0);
-        configureSignedDecimalValueInput(slider, " ms");
+        NumericInput::configureSignedDecimalValueInput(slider, " ms");
         slider.textFromValueFunction = [] (double value)
         {
             return juce::String(value, 0) + " ms";
@@ -1105,7 +526,7 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     sampleLoopBpmSlider.valueFromTextFunction = [this] (const juce::String& text)
     {
         double value = 0.0;
-        return parseSignedDecimalInput(text, " BPM", value)
+        return NumericInput::parseSignedDecimalInput(text, " BPM", value)
             ? value : sampleLoopBpmSlider.getValue();
     };
     sampleLoopBpmSlider.updateText();
@@ -1190,23 +611,183 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
         grabKeyboardFocus();
     };
 
-    sampleGrid.setSampleGroups(processorRef.getSampleGroups());
+    displayedSampleMapRevision = processorRef.getSampleMapRevision();
+    mappedSampleGroups = processorRef.getMappedSampleGroups();
+    const auto& numberedSamples = processorRef.getNumberedSamples();
+    sampleGrid.setSamples(numberedSamples);
+    sampleGrid.updateMidiNotes(mappedSampleGroups);
+    juce::StringArray sampleNames;
+    for (const auto& sample : numberedSamples)
+        sampleNames.add(sample.name);
+    sampleReplacementPicker.setSamples(sampleNames);
+    sampleReplacementPicker.onPreview = [this] (int source) { processorRef.previewSample(source); };
+    sampleReplacementPicker.onPreviewPress = [this] (int source) { return processorRef.previewSample(source, true); };
+    sampleReplacementPicker.onPreviewRelease = [this] (uint32_t hold) { processorRef.releaseSampleAudition(hold); };
+    sampleReplacementPicker.onConfirm = [this] (int source)
+    {
+        if (processorRef.replaceSample(sampleReplacementSlot, source))
+        {
+            refreshSampleMidiMap();
+            setSampleReplacementSlot(-1);
+        }
+    };
+    sampleReplacementPicker.onClose = [this] { setSampleReplacementSlot(-1); };
+    sampleGrid.onReplace = [this] (int slot) { setSampleReplacementSlot(slot); };
+    addChildComponent(sampleReplacementPicker);
     sampleGrid.onEdit = [this] (int group)
     {
         if (livePlayGroup >= 0)
             return;
 
         shakeButton.setToggleState(false, juce::dontSendNotification);
-        selectSampleGroupForEditing(group);
+        sampleEffectsGroup = group;
+        selectSampleGroupForEditing(mappedSampleGroups[static_cast<size_t>(group)].sourceGroup);
         setSampleEffectsModalVisible(true);
     };
     sampleGrid.onLivePlay = [this] (int group)
     {
-        selectSampleGroupForEditing(group);
+        selectSampleGroupForEditing(mappedSampleGroups[static_cast<size_t>(group)].sourceGroup);
         setLivePlayGroup(group);
     };
     sampleGrid.onAudition = [this] (int note) { return processorRef.auditionSample(note); };
+    sampleGrid.onAuditionPress = [this] (int note) { return processorRef.startSampleAudition(note); };
+    sampleGrid.onAuditionRelease = [this] (uint32_t hold) { processorRef.releaseSampleAudition(hold); };
     addAndMakeVisible(sampleGrid);
+    addAndMakeVisible(grooveHeader);
+    grooveHeader.update(GrooveView::normal, 0, processorRef.getMetronomeClickGeneration());
+    grooveHeader.onBpmChange = [this](int bpm)
+    {
+        processorRef.grooves.setBpm(bpm, processorRef.grooveMeter.load());
+        refreshGroove();
+    };
+    grooveHeader.onBpmSync = [this]
+    {
+        processorRef.grooves.syncBpmToProject();
+        refreshGroove();
+    };
+    grooveHeader.onRecord = [this]
+    {
+        auto& session = processorRef.grooves;
+        stopGroove();
+        grooveBrowserOpen = false;
+        if (session.mode() == GrooveView::normal)
+            session.arm(processorRef.getProjectBpm(), processorRef.grooveMeter.load());
+        else if (session.mode() == GrooveView::setup)
+        {
+            std::array<int, 128> slots;
+            slots.fill(-1);
+            for (const auto& group : mappedSampleGroups)
+            {
+                slots[size_t(group.midiNote)] = group.slot;
+                if (group.isDirectional())
+                    slots[size_t(group.downMidiNote)] = slots[size_t(group.accentMidiNote)] = group.slot;
+            }
+            session.startRecording(processorRef.groovePlayer, slots);
+        }
+        else
+            session.stopRecording(processorRef.groovePlayer);
+        updateMainPanelVisibility();
+        refreshGroove();
+        updateGrooveClock();
+    };
+    groovePanel.onTiming = [this](int bars, int top, int bottom)
+    {
+        processorRef.grooves.setTiming(bars, top, bottom);
+        refreshGroove();
+    };
+    groovePanel.onRevert = [this]
+    {
+        processorRef.grooves.revert();
+        processorRef.grooves.refreshRecording(processorRef.groovePlayer);
+        refreshGroove();
+    };
+    addAndMakeVisible(groovePanel);
+    addChildComponent(grooveBrowser);
+    groovePanel.onBrowse = [this]
+    {
+        if (sampleReplacementSlot >= 0)
+            setSampleReplacementSlot(-1);
+        stopGroove();
+        if (processorRef.grooves.mode() == GrooveView::recording)
+            processorRef.grooves.stopRecording(processorRef.groovePlayer);
+        refreshGroove();
+        updateGrooveClock();
+        grooveBrowserOpen = !grooveBrowserOpen;
+        if (grooveBrowserOpen) refreshGrooveLibrary();
+        updateMainPanelVisibility();
+    };
+    grooveBrowser.onClose = [this]
+    {
+        stopGroove();
+        grooveBrowserOpen = false;
+        updateMainPanelVisibility();
+    };
+    groovePanel.onNew = [this]
+    {
+        stopGroove();
+        processorRef.grooves.create(processorRef.getProjectBpm(), processorRef.grooveMeter.load());
+        grooveBrowserOpen = false;
+        updateMainPanelVisibility();
+        refreshGroove();
+    };
+    groovePanel.onSave = [this]
+    {
+        const auto result = processorRef.grooves.save(processorRef.getProjectBpm());
+        if (result.failed())
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                   "Save groove", result.getErrorMessage());
+        refreshGroove();
+        if (grooveBrowserOpen) refreshGrooveLibrary();
+    };
+    groovePanel.onRename = [this](const juce::String& title)
+    {
+        processorRef.grooves.rename(title);
+        displayedGrooveRevision = 0;
+        refreshGroove();
+    };
+    groovePanel.onPlay = [this]
+    {
+        processorRef.grooves.drain();
+        toggleGroove(processorRef.grooves.current(), true);
+    };
+    grooveBrowser.onSelect = [this](const juce::String& id)
+    {
+        for (const auto& pattern : libraryGrooves)
+            if (pattern.id == id)
+            {
+                processorRef.grooves.select(pattern);
+                grooveBrowser.onClose();
+                refreshGroove();
+                return;
+            }
+    };
+    grooveBrowser.onPlay = [this](const juce::String& id)
+    {
+        for (const auto& pattern : libraryGrooves)
+            if (pattern.id == id)
+            {
+                toggleGroove(pattern, false);
+                return;
+            }
+    };
+    refreshGroove();
+    groovePanel.onDrag = [this] (juce::Component& source)
+    {
+        processorRef.grooves.drain();
+        auto pattern = processorRef.grooves.current();
+        if (pattern.followsProjectBpm)
+            pattern.bpm = juce::jlimit(double(GroovePattern::minimumBpm), double(GroovePattern::maximumBpm),
+                                       processorRef.getProjectBpm());
+        const auto directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("ulichpercs-midi");
+        const auto file = directory.getChildFile(juce::Uuid().toString()).getChildFile(
+            juce::File::createLegalFileName(pattern.name) + ".mid");
+        const auto result = pattern.writeFile(file, true);
+        if (result.failed() || !juce::DragAndDropContainer::performExternalDragDropOfFiles(
+                {file.getFullPathName()}, false, &source))
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Drag MIDI",
+                result.failed() ? result.getErrorMessage() : juce::String("Could not start the MIDI file drag."));
+    };
 
     livePlaySurface = std::make_unique<SampleEffectsModalSurface>();
     livePlaySurface->setName("Live play area");
@@ -1275,12 +856,16 @@ AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor (AudioPluginAud
     resized();
     setSampleEffectsModalVisible(false);
     startTimer(editorRefreshTimerId, 1000 / 30);
+    startTimer(triggerHighlightTimerId, 1000 / 60);
 }
 
-AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
+PluginEditorContent::~PluginEditorContent()
 {
+    stopGroove();
     stopTimer(editorRefreshTimerId);
     stopTimer(shakeFallbackTimerId);
+    stopTimer(triggerHighlightTimerId);
+    processorRef.cancelSampleAuditions();
     processorRef.setInputControlTarget(-1);
     inputControlMidi.setActive(false);
 #if JUCE_MAC
@@ -1301,8 +886,11 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     sampleWaveformEditor.endDrag();
     equaliserEditor.onSelected = {};
     sampleGrid.onEdit = {};
+    sampleGrid.onReplace = {};
     sampleGrid.onLivePlay = {};
     sampleGrid.onAudition = {};
+    sampleGrid.onAuditionPress = {};
+    sampleGrid.onAuditionRelease = {};
     for (const auto& binding : sampleSpecificSliderBindings)
     {
         binding.slider->removeMouseListener(this);
@@ -1323,12 +911,7 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     transientFadeSlider.setLookAndFeel(nullptr);
     ottSlider.setLookAndFeel(nullptr);
     shakeLooseSlider.setLookAndFeel(nullptr);
-    noiseModulationSlider.setLookAndFeel(nullptr);
-    noiseGainSlider.setLookAndFeel(nullptr);
-    noiseSourceSelector.onChange = {};
-    noiseSourceSelector.setLookAndFeel(nullptr);
-    noiseTriggerSelector.setLookAndFeel(nullptr);
-    noiseReleaseSlider.setLookAndFeel(nullptr);
+    noisePanel.reset();
     sampleGainSlider.setLookAndFeel(nullptr);
     samplePunchSlider.setLookAndFeel(nullptr);
     samplePitchSlider.setLookAndFeel(nullptr);
@@ -1338,7 +921,7 @@ AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
     customLNF.reset();
 }
 
-void AudioPluginAudioProcessorEditor::bindSliderToParameter(
+void PluginEditorContent::bindSliderToParameter(
     juce::Slider& slider,
     const juce::String& parameterId,
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>& attachment,
@@ -1357,7 +940,7 @@ void AudioPluginAudioProcessorEditor::bindSliderToParameter(
     // Processor listeners mirror values even when this editor is closed.
 }
 
-void AudioPluginAudioProcessorEditor::refreshSampleSpecificControls()
+void PluginEditorContent::refreshSampleSpecificControls()
 {
     const juce::ScopedValueSetter<bool> guard(ignoreSampleSpecificEdits, true);
     equaliserEditor.selectionChanged();
@@ -1396,7 +979,7 @@ void AudioPluginAudioProcessorEditor::refreshSampleSpecificControls()
     resized();
 }
 
-void AudioPluginAudioProcessorEditor::updateSampleTrimInputs()
+void PluginEditorContent::updateSampleTrimInputs()
 {
     sampleWaveformEditor.selectionChanged();
     const double durationMs = sampleWaveformEditor.getDurationMs();
@@ -1419,7 +1002,7 @@ void AudioPluginAudioProcessorEditor::updateSampleTrimInputs()
     }
 }
 
-void AudioPluginAudioProcessorEditor::commitSampleTrimInput(juce::Slider& slider,
+void PluginEditorContent::commitSampleTrimInput(juce::Slider& slider,
                                                              const char* parameterId)
 {
     if (ignoreSampleTrimInputChanges)
@@ -1459,7 +1042,7 @@ void AudioPluginAudioProcessorEditor::commitSampleTrimInput(juce::Slider& slider
     updateSampleTrimInputs();
 }
 
-void AudioPluginAudioProcessorEditor::parameterGestureChanged(int parameterIndex, bool gestureIsStarting)
+void PluginEditorContent::parameterGestureChanged(int parameterIndex, bool gestureIsStarting)
 {
     // Host callbacks may run on audio. Edit tracking and UI updates stay on the
     // message thread; ordinary automation/selection updates have no UI gesture.
@@ -1475,7 +1058,7 @@ void AudioPluginAudioProcessorEditor::parameterGestureChanged(int parameterIndex
         }
 }
 
-void AudioPluginAudioProcessorEditor::parameterValueChanged(int parameterIndex, float newValue)
+void PluginEditorContent::parameterValueChanged(int parameterIndex, float newValue)
 {
     if (juce::Thread::getCurrentThreadId() != editorThreadId || ignoreSampleSpecificEdits)
         return;
@@ -1497,7 +1080,7 @@ void AudioPluginAudioProcessorEditor::parameterValueChanged(int parameterIndex, 
         }
 }
 
-juce::RangedAudioParameter* AudioPluginAudioProcessorEditor::getSelectedApplyToAllParameter() const
+juce::RangedAudioParameter* PluginEditorContent::getSelectedApplyToAllParameter() const
 {
     const int parameterIndex = applyToAllEffectSelector.getSelectedId() - 1;
     if (parameterIndex < 0 || parameterIndex >= static_cast<int>(applyToAllParameters.size()))
@@ -1506,7 +1089,7 @@ juce::RangedAudioParameter* AudioPluginAudioProcessorEditor::getSelectedApplyToA
     return applyToAllParameters[(size_t) parameterIndex];
 }
 
-void AudioPluginAudioProcessorEditor::selectApplyToAllEffect(juce::RangedAudioParameter& parameter)
+void PluginEditorContent::selectApplyToAllEffect(juce::RangedAudioParameter& parameter)
 {
     const auto* definition = PluginParameters::findSampleSpecificParameter(parameter.paramID);
     const auto effectId = definition != nullptr && definition->effectId != nullptr
@@ -1520,7 +1103,7 @@ void AudioPluginAudioProcessorEditor::selectApplyToAllEffect(juce::RangedAudioPa
         }
 }
 
-void AudioPluginAudioProcessorEditor::refreshApplyToAllButton()
+void PluginEditorContent::refreshApplyToAllButton()
 {
     auto* parameter = getSelectedApplyToAllParameter();
     const bool canApply = parameter != nullptr && !processorRef.getSampleGroups().empty();
@@ -1531,37 +1114,104 @@ void AudioPluginAudioProcessorEditor::refreshApplyToAllButton()
         : "Select or edit a sample-specific effect to apply it to all samples.");
 }
 
-void AudioPluginAudioProcessorEditor::updateMainPanelVisibility()
+void PluginEditorContent::setSampleReplacementSlot(int slot)
 {
-    const bool visible = !sampleEffectsModalOpen && livePlayGroup < 0;
-    sampleGrid.setVisible(visible);
-    juce::Component* const noiseComponents[] = {
-        &noiseSourceSelector, &noiseGainSlider, &noiseLabel, &noiseSourceLabel,
-        &noiseTriggerLabel, &noiseFollowLabel, &noiseWaveform, &noiseTriggerSelector,
-        &noiseModulationSlider, &noiseModulationLabel, &noiseReleaseSlider, &noiseReleaseLabel
+    const bool wasOpen = sampleReplacementSlot >= 0;
+    if (!wasOpen && slot < 0)
+        return;
+
+    processorRef.cancelSampleAuditions();
+    sampleReplacementSlot = slot;
+    const bool open = slot >= 0;
+    sampleReplacementPicker.setVisible(open);
+    updateMainPanelVisibility();
+    if (open)
+    {
+        sampleReplacementPicker.resetSelection();
+        refreshSamplePickerActivity();
+        sampleReplacementPicker.toFront(true);
+    }
+    else if (sampleGrid.isShowing())
+    {
+        sampleGrid.grabKeyboardFocus();
+    }
+}
+
+void PluginEditorContent::refreshSampleMidiMap()
+{
+    const auto revision = processorRef.getSampleMapRevision();
+    if (revision == displayedSampleMapRevision)
+        return;
+
+    auto updated = processorRef.getMappedSampleGroups();
+    const auto findUpdatedGroup = [&] (int index)
+    {
+        if (index < 0)
+            return -1;
+        const auto& previous = mappedSampleGroups[static_cast<size_t>(index)];
+        const auto found = std::find_if(updated.begin(), updated.end(), [&] (const auto& group)
+        {
+            return group.slot == previous.slot && group.sourceGroup == previous.sourceGroup;
+        });
+        return found == updated.end() ? -1 : static_cast<int>(found - updated.begin());
     };
-    for (auto* component : noiseComponents)
-        component->setVisible(visible);
-    if (noisePanelSurface != nullptr)
-        noisePanelSurface->setVisible(visible);
+    const int updatedLivePlayGroup = findUpdatedGroup(livePlayGroup);
+    const int updatedEffectsGroup = findUpdatedGroup(sampleEffectsGroup);
+    if (livePlayGroup >= 0 && updatedLivePlayGroup < 0)
+        setLivePlayGroup(-1);
+    if (sampleEffectsModalOpen && updatedEffectsGroup < 0)
+        setSampleEffectsModalVisible(false);
+
+    livePlayGroup = updatedLivePlayGroup;
+    sampleEffectsGroup = updatedEffectsGroup;
+    mappedSampleGroups = std::move(updated);
+    sampleGrid.updateMidiNotes(mappedSampleGroups);
+    displayedSampleMapRevision = revision;
+    groovePanel.display(processorRef.grooves.current(), mappedSampleGroups);
+    if (grooveBrowserOpen)
+        refreshGrooveLibrary();
 }
 
-bool AudioPluginAudioProcessorEditor::isNonDirectionalLivePlayOpen() const noexcept
+void PluginEditorContent::refreshSamplePickerActivity()
 {
-    return livePlayGroup >= 0 && !processorRef.isSampleGroupDirectional(livePlayGroup);
+    const int count = static_cast<int>(processorRef.getNumberedSamples().size());
+    for (int i = 0; i < count; ++i)
+        sampleReplacementPicker.setSamplePlaying(i, processorRef.isSampleTriggeredFromMidi(i));
 }
 
-bool AudioPluginAudioProcessorEditor::isInputControlOpen() const noexcept
+void PluginEditorContent::updateMainPanelVisibility()
+{
+    const bool showMainPanels = !sampleEffectsModalOpen && livePlayGroup < 0;
+    if (!showMainPanels)
+        processorRef.cancelSampleAuditions();
+    if (!showMainPanels || sampleReplacementSlot >= 0)
+    {
+        stopGroove();
+        grooveBrowserOpen = false;
+    }
+    groovePanel.setVisible(showMainPanels);
+    grooveBrowser.setVisible(showMainPanels && grooveBrowserOpen);
+    sampleGrid.setVisible(showMainPanels && sampleReplacementSlot < 0 && !grooveBrowserOpen);
+    if (noisePanel != nullptr)
+        noisePanel->setVisible(showMainPanels);
+}
+
+bool PluginEditorContent::isNonDirectionalLivePlayOpen() const noexcept
+{
+    return livePlayGroup >= 0 && !mappedSampleGroups[static_cast<size_t>(livePlayGroup)].isDirectional();
+}
+
+bool PluginEditorContent::isInputControlOpen() const noexcept
 {
     return isNonDirectionalLivePlayOpen() && inputControlButton.getToggleState();
 }
 
-bool AudioPluginAudioProcessorEditor::isTouchpadPlayOpen() const noexcept
+bool PluginEditorContent::isTouchpadPlayOpen() const noexcept
 {
     return isNonDirectionalLivePlayOpen() && !inputControlButton.getToggleState();
 }
 
-void AudioPluginAudioProcessorEditor::setLivePlayGroup(int group)
+void PluginEditorContent::setLivePlayGroup(int group)
 {
     const bool visible = group >= 0;
     if (visible && sampleEffectsModalOpen)
@@ -1588,11 +1238,14 @@ void AudioPluginAudioProcessorEditor::setLivePlayGroup(int group)
     repaint();
 }
 
-void AudioPluginAudioProcessorEditor::setSampleEffectsModalVisible(bool shouldBeVisible)
+void PluginEditorContent::setSampleEffectsModalVisible(bool shouldBeVisible)
 {
     sampleEffectsModalOpen = shouldBeVisible;
     if (!shouldBeVisible)
+    {
+        sampleEffectsGroup = -1;
         shakeButton.setToggleState(false, juce::dontSendNotification);
+    }
 
     if (sampleEffectsModalSurface != nullptr)
         sampleEffectsModalSurface->setVisible(shouldBeVisible);
@@ -1611,7 +1264,7 @@ void AudioPluginAudioProcessorEditor::setSampleEffectsModalVisible(bool shouldBe
     repaint();
 }
 
-void AudioPluginAudioProcessorEditor::updateSampleEditorTabVisibility()
+void PluginEditorContent::updateSampleEditorTabVisibility()
 {
     updateShakeMode();
     const bool showEffects = sampleEffectsModalOpen && effectsTabSelected;
@@ -1678,7 +1331,7 @@ void AudioPluginAudioProcessorEditor::updateSampleEditorTabVisibility()
         component->setVisible(showWarp);
 }
 
-void AudioPluginAudioProcessorEditor::openNoiseFileChooser()
+void PluginEditorContent::openNoiseFileChooser()
 {
     // Use the same registered decoders as noise imports, including platform codecs.
     juce::AudioFormatManager formats;
@@ -1688,7 +1341,7 @@ void AudioPluginAudioProcessorEditor::openNoiseFileChooser()
     noiseFileChooser->launchAsync(
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
             | juce::FileBrowserComponent::canSelectMultipleItems,
-        [editor = juce::Component::SafePointer<AudioPluginAudioProcessorEditor>(this)]
+        [editor = juce::Component::SafePointer<PluginEditorContent>(this)]
         (const juce::FileChooser& chooser)
         {
             if (editor == nullptr)
@@ -1702,7 +1355,7 @@ void AudioPluginAudioProcessorEditor::openNoiseFileChooser()
         });
 }
 
-bool AudioPluginAudioProcessorEditor::isInterestedInFileDrag(const juce::StringArray& files)
+bool PluginEditorContent::isInterestedInFileDrag(const juce::StringArray& files)
 {
     if (onboardingModal.isVisible())
         return false;
@@ -1713,51 +1366,56 @@ bool AudioPluginAudioProcessorEditor::isInterestedInFileDrag(const juce::StringA
     return false;
 }
 
-void AudioPluginAudioProcessorEditor::fileDragEnter(const juce::StringArray& files, int, int)
+void PluginEditorContent::fileDragEnter(const juce::StringArray& files, int, int)
 {
     noiseFileDragActive = isInterestedInFileDrag(files);
     repaint();
 }
 
-void AudioPluginAudioProcessorEditor::fileDragExit(const juce::StringArray&)
+void PluginEditorContent::fileDragExit(const juce::StringArray&)
 {
     noiseFileDragActive = false;
     repaint();
 }
 
-void AudioPluginAudioProcessorEditor::filesDropped(const juce::StringArray& files, int, int)
+void PluginEditorContent::filesDropped(const juce::StringArray& files, int, int)
 {
     noiseFileDragActive = false;
     repaint();
     if (!isInterestedInFileDrag(files))
         return;
 
-    noiseWaveform.endDrag();
+    noisePanel->endWaveformDrag();
     for (const auto& path : files)
         if (BackgroundNoisePlayer::canImportFile(juce::File(path)))
             processorRef.importNoiseFile(juce::File(path));
 }
 
-void AudioPluginAudioProcessorEditor::visibilityChanged()
+void PluginEditorContent::visibilityChanged()
 {
     if (!isShowing())
     {
+        stopGroove();
+        processorRef.cancelSampleAuditions();
         setLivePlayGroup(-1);
+        setSampleReplacementSlot(-1);
         sampleWaveformEditor.endDrag();
+        if (noisePanel != nullptr)
+            noisePanel->endWaveformDrag();
         noiseFileDragActive = false;
         repaint();
     }
 }
 
-void AudioPluginAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+void PluginEditorContent::paintOverChildren(juce::Graphics& g)
 {
     if (isTouchpadPlayOpen() && livePlaySurface != nullptr)
     {
-        const auto& groups = processorRef.getSampleGroups();
+        const auto& groups = mappedSampleGroups;
         const auto& primary = groups[static_cast<size_t>(livePlayGroup)];
         const bool hasP2 = std::any_of(groups.begin(), groups.end(), [&] (const auto& candidate)
         {
-            return candidate.noteIndex == primary.noteIndex && candidate.pitchIndex == 2
+            return candidate.slot == primary.slot && candidate.pitchIndex == 2
                 && candidate.midiNote != primary.midiNote;
         });
         if (hasP2)
@@ -1770,11 +1428,11 @@ void AudioPluginAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
         return;
     }
 
-    if (!noiseFileDragActive || noisePanelSurface == nullptr || livePlayGroup >= 0)
+    if (!noiseFileDragActive || noisePanel == nullptr || livePlayGroup >= 0)
         return;
 
     // Paint above every child without introducing another drag target.
-    const auto bounds = noisePanelSurface->getBounds();
+    const auto bounds = noisePanel->getBounds();
     g.setColour(juce::Colour(0xffa5a4a4));
     g.fillRect(bounds);
     g.setColour(juce::Colours::black);
@@ -1782,9 +1440,9 @@ void AudioPluginAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
     g.drawText("Drop noise", bounds, juce::Justification::centred);
 }
 
-void AudioPluginAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
+void PluginEditorContent::mouseDown(const juce::MouseEvent& event)
 {
-    if (!event.mods.isLeftButtonDown())
+    if (!event.mods.isLeftButtonDown() || event.mods.isPopupMenu())
         return;
 
     // Dismiss from the editor background. Child controls keep their own clicks.
@@ -1816,24 +1474,35 @@ void AudioPluginAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
             }
 }
 
-bool AudioPluginAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
+bool PluginEditorContent::keyPressed(const juce::KeyPress& key)
 {
+    if (grooveBrowserOpen)
+    {
+        if (key == juce::KeyPress::escapeKey)
+        {
+            grooveBrowser.onClose();
+            return true;
+        }
+        return juce::Component::keyPressed(key);
+    }
+    if (sampleReplacementSlot >= 0)
+        return sampleReplacementPicker.keyPressed(key);
     if (hasKeyboardFocus(false) && sampleGrid.keyPressed(key))
         return true;
 
     auto* parameter = getSelectedApplyToAllParameter();
     if (parameter == nullptr)
-        return juce::AudioProcessorEditor::keyPressed(key);
+        return juce::Component::keyPressed(key);
 
     for (const auto& binding : sampleSpecificSliderBindings)
         if (binding.slider != nullptr && binding.parameterId == parameter->paramID)
-            return nudgeSliderFromArrow(*binding.slider, key, binding.slider->getValue())
-                || juce::AudioProcessorEditor::keyPressed(key);
+            return SliderKeyboard::nudgeSliderFromArrow(*binding.slider, key, binding.slider->getValue())
+                || juce::Component::keyPressed(key);
 
-    return juce::AudioProcessorEditor::keyPressed(key);
+    return juce::Component::keyPressed(key);
 }
 
-float AudioPluginAudioProcessorEditor::getParameterDefaultValue(const juce::String& parameterId) const
+float PluginEditorContent::getParameterDefaultValue(const juce::String& parameterId) const
 {
     if (auto* parameter = processorRef.parameters.getParameter(parameterId))
         return parameter->convertFrom0to1(parameter->getDefaultValue());
@@ -1841,7 +1510,7 @@ float AudioPluginAudioProcessorEditor::getParameterDefaultValue(const juce::Stri
     return 0.0f;
 }
 
-void AudioPluginAudioProcessorEditor::selectSampleGroupForEditing(int groupIndex)
+void PluginEditorContent::selectSampleGroupForEditing(int groupIndex)
 {
     const juce::ScopedValueSetter<bool> guard(ignoreSampleSpecificEdits, true);
     if (groupIndex != processorRef.getSelectedSampleGroupIndex())
@@ -1854,24 +1523,24 @@ void AudioPluginAudioProcessorEditor::selectSampleGroupForEditing(int groupIndex
         refreshSampleSpecificControls();
 }
 
-void AudioPluginAudioProcessorEditor::resetShakeMidiInputCheck() noexcept
+void PluginEditorContent::resetShakeMidiInputCheck() noexcept
 {
     shakeMidiInputChecks.fill({});
     shakeMidiInputWarningShown = false;
 }
 
-AudioPluginAudioProcessorEditor::InputControlMidiWorker::InputControlMidiWorker(AudioPluginAudioProcessor& p)
+PluginEditorContent::InputControlMidiWorker::InputControlMidiWorker(AudioPluginAudioProcessor& p)
     : juce::Thread("ULICHPERC microphone MIDI"), processor(p)
 {
 }
 
-AudioPluginAudioProcessorEditor::InputControlMidiWorker::~InputControlMidiWorker()
+PluginEditorContent::InputControlMidiWorker::~InputControlMidiWorker()
 {
     // Join after waking the worker so its client releases the helper lease.
     stopThread(-1);
 }
 
-void AudioPluginAudioProcessorEditor::InputControlMidiWorker::setActive(bool shouldRun)
+void PluginEditorContent::InputControlMidiWorker::setActive(bool shouldRun)
 {
     if (active.load(std::memory_order_relaxed) != shouldRun)
     {
@@ -1882,8 +1551,8 @@ void AudioPluginAudioProcessorEditor::InputControlMidiWorker::setActive(bool sho
         startThread();
 }
 
-AudioPluginAudioProcessorEditor::InputControlMidiWorker::Notices
-AudioPluginAudioProcessorEditor::InputControlMidiWorker::takeNotices()
+PluginEditorContent::InputControlMidiWorker::Notices
+PluginEditorContent::InputControlMidiWorker::takeNotices()
 {
     const auto target = processor.getInputControlMidiTarget();
     const juce::ScopedLock lock(noticeLock);
@@ -1892,7 +1561,7 @@ AudioPluginAudioProcessorEditor::InputControlMidiWorker::takeNotices()
     return { target.note >= 0 && target == launch, target.note >= 0 && target == warning };
 }
 
-void AudioPluginAudioProcessorEditor::InputControlMidiWorker::run()
+void PluginEditorContent::InputControlMidiWorker::run()
 {
     constexpr int hitPollMs = 2;
     constexpr int connectionPollMs = 16;
@@ -1962,7 +1631,7 @@ void AudioPluginAudioProcessorEditor::InputControlMidiWorker::run()
     }
 }
 
-void AudioPluginAudioProcessorEditor::watchShakeMidiInput(int note)
+void PluginEditorContent::watchShakeMidiInput(int note)
 {
     if (!shakeMidiInputMonitoring || shakeMidiInputWarningShown || note < 0 || note > 127)
         return;
@@ -1970,7 +1639,7 @@ void AudioPluginAudioProcessorEditor::watchShakeMidiInput(int note)
     check.watch(processorRef.getIncomingNoteOnGeneration(note), juce::Time::getMillisecondCounterHiRes());
 }
 
-void AudioPluginAudioProcessorEditor::checkShakeMidiInput()
+void PluginEditorContent::checkShakeMidiInput()
 {
     if (shakeMidiInputWarningShown)
         return;
@@ -1988,29 +1657,29 @@ void AudioPluginAudioProcessorEditor::checkShakeMidiInput()
     }
 }
 
-void AudioPluginAudioProcessorEditor::showShakeMidiInputWarning()
+void PluginEditorContent::showShakeMidiInputWarning()
 {
     shakeMidiInputWarningShown = true;
     juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
         "SHAKE MIDI input", "Enable ULICHPERC MIDI in your DAW settings.");
 }
 
-void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
+void PluginEditorContent::updateShakeMode(bool pollMidi)
 {
     const auto take = processorRef.getRecordedMidiStatus();
     midiDragButton.setVisible(sampleEffectsModalOpen);
     midiDragButton.setEnabled(take.available);
     midiInsertButton.setVisible(sampleEffectsModalOpen && abletonMidiInsertSupported);
     midiInsertButton.setEnabled(take.available && !abletonMidiBridge.isPending());
-    const int group = livePlayGroup >= 0 ? livePlayGroup : processorRef.getSelectedSampleGroupIndex();
+    const int group = livePlayGroup >= 0 ? livePlayGroup : sampleEffectsGroup;
     const int input = processorRef.getVirtualMidiInput();
     const bool trackMidi = input > 0;
     const bool nonDirectional = isNonDirectionalLivePlayOpen();
     const bool inputControl = isInputControlOpen();
     const bool touchpad = nonDirectional && !inputControl;
+    const auto& groups = mappedSampleGroups;
     const bool shakeEligible = (sampleEffectsModalOpen || livePlayGroup >= 0)
-        && processorRef.isSampleGroupDirectional(group);
-    const auto& groups = processorRef.getSampleGroups();
+        && group >= 0 && groups[static_cast<size_t>(group)].isDirectional();
     processorRef.setInputControlTarget(inputControl && isShowing() ? groups[static_cast<size_t>(group)].midiNote : -1,
                                        trackMidi);
     shakeButton.setVisible(shakeEligible && sampleEffectsModalOpen);
@@ -2051,8 +1720,22 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
     shakeAreaStartButton.setButtonText(wantsShake ? "CLICK TO STOP" : "CLICK TO START");
     const bool listening = (wantsShake || ((touchpad || (inputControl && trackMidi)) && isShowing()))
         && !processorRef.isPlaybackBypassed();
+    std::array<int, 3> nextLiveMidiNotes { -1, -1, -1 };
+    if (listening)
+    {
+        const auto& primary = groups[static_cast<size_t>(group)];
+        nextLiveMidiNotes = { primary.midiNote, primary.downMidiNote, primary.accentMidiNote };
+        if (touchpad)
+        {
+            const auto alternate = std::find_if(groups.begin(), groups.end(), [&] (const auto& candidate)
+            {
+                return candidate.slot == primary.slot && candidate.pitchIndex == 2;
+            });
+            nextLiveMidiNotes[1] = alternate != groups.end() ? alternate->midiNote : primary.midiNote;
+        }
+    }
     if (listening != liveMidiListening || group != liveMidiGroup || input != liveMidiInput
-        || inputControl != liveMidiUsesInputControl)
+        || inputControl != liveMidiUsesInputControl || nextLiveMidiNotes != liveMidiNotes)
     {
         virtualMidi.release();
         liveMidiListening = listening;
@@ -2062,20 +1745,7 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
         liveMidiInput = input;
         shakeGesture.resetStrokeHistory();
         resetShakeMidiInputCheck();
-        liveMidiNotes = { -1, -1, -1 };
-        if (listening)
-        {
-            const auto& primary = groups[static_cast<size_t>(group)];
-            liveMidiNotes = { primary.midiNote, primary.downMidiNote, primary.accentMidiNote };
-            if (touchpad)
-            {
-                const auto alternate = std::find_if(groups.begin(), groups.end(), [&] (const auto& candidate)
-                {
-                    return candidate.noteIndex == primary.noteIndex && candidate.pitchIndex == 2;
-                });
-                liveMidiNotes[1] = alternate != groups.end() ? alternate->midiNote : primary.midiNote;
-            }
-        }
+        liveMidiNotes = nextLiveMidiNotes;
         processorRef.setLivePlayNotes(trackMidi ? -1 : liveMidiNotes[0], liveMidiNotes[1], liveMidiNotes[2]);
         processorRef.setShakeVirtualMidiActive(listening && trackMidi);
         if (listening && trackMidi)
@@ -2128,7 +1798,7 @@ void AudioPluginAudioProcessorEditor::updateShakeMode(bool pollMidi)
         : "Move to audition the selected sample internally. Enable TRACK MIDI to send notes through the DAW input.");
 }
 
-bool AudioPluginAudioProcessorEditor::triggerLiveHit(int velocity, size_t noteIndex)
+bool PluginEditorContent::triggerLiveHit(int velocity, size_t noteIndex)
 {
     if (!liveMidiListening || noteIndex >= liveMidiNotes.size())
         return false;
@@ -2143,7 +1813,7 @@ bool AudioPluginAudioProcessorEditor::triggerLiveHit(int velocity, size_t noteIn
     return processorRef.triggerLivePlay(velocity, noteIndex);
 }
 
-void AudioPluginAudioProcessorEditor::handleTouchpadHit(int velocity, std::optional<juce::Point<float>> touch,
+void PluginEditorContent::handleTouchpadHit(int velocity, std::optional<juce::Point<float>> touch,
                                                       double pressedMs)
 {
     if (!isTouchpadPlayOpen() || isCurrentlyBlockedByAnotherModalComponent())
@@ -2157,19 +1827,16 @@ void AudioPluginAudioProcessorEditor::handleTouchpadHit(int velocity, std::optio
     const bool accepted = triggerLiveHit(velocity, edge ? 1 : 0);
     if (accepted)
         nextTouchpadHitMs = pressedMs + touchpadHitIntervalMs;
-#if JUCE_MAC && JUCE_DEBUG
-    TrackpadPlayView::logMidiHit(liveMidiNotes[edge ? 1 : 0], velocity, liveMidiInput > 0, accepted);
-#endif
 }
 
-bool AudioPluginAudioProcessorEditor::isOverLooseControl(juce::Point<float> position) const noexcept
+bool PluginEditorContent::isOverLooseControl(juce::Point<float> position) const noexcept
 {
     return shakeLooseSlider.isVisible()
         && shakeLooseSlider.getBounds().getUnion(shakeLooseValueInput.getBounds())
             .getUnion(shakeLooseLabel.getBounds()).toFloat().contains(position);
 }
 
-void AudioPluginAudioProcessorEditor::handleShakeMouseMove(const juce::MouseEvent& event)
+void PluginEditorContent::handleShakeMouseMove(const juce::MouseEvent& event)
 {
     if (isNonDirectionalLivePlayOpen())
         return;
@@ -2188,8 +1855,9 @@ void AudioPluginAudioProcessorEditor::handleShakeMouseMove(const juce::MouseEven
     }
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
     const double previousDeadline = shakeGesture.getFallbackDeadlineMs();
+    const int source = mappedSampleGroups[static_cast<size_t>(liveMidiGroup)].sourceGroup;
     shakeGesture.move(position, nowMs, static_cast<float>(getWidth()),
-                      processorRef.getVelocityGroupRange(liveMidiNotes[0], 3),
+                      processorRef.getVelocityGroupRange(source, 3),
                       hasPreviousShakeDownStarted(),
                       [this] (const ShakeGesture::Hit& hit)
     {
@@ -2199,7 +1867,7 @@ void AudioPluginAudioProcessorEditor::handleShakeMouseMove(const juce::MouseEven
         scheduleShakeFallback(nowMs);
 }
 
-void AudioPluginAudioProcessorEditor::scheduleShakeFallback(double nowMs)
+void PluginEditorContent::scheduleShakeFallback(double nowMs)
 {
     const double deadline = shakeGesture.getFallbackDeadlineMs();
     if (deadline > 0.0)
@@ -2208,12 +1876,12 @@ void AudioPluginAudioProcessorEditor::scheduleShakeFallback(double nowMs)
         stopTimer(shakeFallbackTimerId);
 }
 
-bool AudioPluginAudioProcessorEditor::hasPreviousShakeDownStarted() const noexcept
+bool PluginEditorContent::hasPreviousShakeDownStarted() const noexcept
 {
     return processorRef.getDownPlaybackGeneration(liveMidiNotes[0]) != downPlaybackGenerationBeforeSend;
 }
 
-bool AudioPluginAudioProcessorEditor::acceptShakeHit(const ShakeGesture::Hit& hit)
+bool PluginEditorContent::acceptShakeHit(const ShakeGesture::Hit& hit)
 {
     const auto noteIndex = static_cast<size_t>(hit.note);
     const bool sendsDown = hit.note != ShakeGesture::Note::up;
@@ -2226,7 +1894,7 @@ bool AudioPluginAudioProcessorEditor::acceptShakeHit(const ShakeGesture::Hit& hi
     return true;
 }
 
-void AudioPluginAudioProcessorEditor::startRecordedMidiDrag()
+void PluginEditorContent::startRecordedMidiDrag()
 {
     const auto file = processorRef.createRecordedShakeMidiFile();
     if (file.existsAsFile())
@@ -2234,7 +1902,7 @@ void AudioPluginAudioProcessorEditor::startRecordedMidiDrag()
             juce::StringArray { file.getFullPathName() }, false, &midiDragButton);
 }
 
-void AudioPluginAudioProcessorEditor::insertRecordedMidi()
+void PluginEditorContent::insertRecordedMidi()
 {
     if (!abletonMidiInsertSupported || abletonMidiBridge.isPending())
         return;
@@ -2252,16 +1920,106 @@ void AudioPluginAudioProcessorEditor::insertRecordedMidi()
     updateShakeMode();
 }
 
-void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
+void PluginEditorContent::refreshGroove()
 {
+    const auto revision = processorRef.grooves.revision();
+    if (revision == displayedGrooveRevision) return;
+    displayedGrooveRevision = revision;
+    const auto current = processorRef.grooves.current();
+    grooveFollowsProjectBpm = current.followsProjectBpm;
+    grooveHeader.setBpm(grooveFollowsProjectBpm ? processorRef.getProjectBpm() : current.bpm);
+    grooveNumerator = juce::jlimit(1, 99, current.numerator);
+    grooveDenominator = current.denominator;
+    grooveBars = current.setupBars();
+    groovePanel.setMode(processorRef.grooves.mode());
+    groovePanel.display(current, mappedSampleGroups);
+    if (auditioningCurrent && processorRef.groovePlayer.isRequested(auditionRequest))
+        processorRef.groovePlayer.publish(&current, auditionRequest);
+}
+
+void PluginEditorContent::updateGrooveClock()
+{
+    const auto mode = processorRef.grooves.mode();
+    double tick = 0;
+    if (mode == GrooveView::recording)
+    {
+        const double beat = processorRef.grooves.recordingBeat();
+        const double bar = grooveNumerator * 4.0 / grooveDenominator;
+        const double length = grooveBars * bar;
+        groovePanel.setPosition(beat < 0 ? -1 : std::fmod(beat, length) / length);
+        tick = std::fmod(juce::jmax(0.0, (beat + bar) * grooveDenominator / 4.0), 2.0);
+    }
+    else
+    {
+        groovePanel.setPosition(-1);
+    }
+    if (grooveFollowsProjectBpm)
+        grooveHeader.setBpm(processorRef.getProjectBpm());
+    grooveHeader.update(mode, tick, processorRef.getMetronomeClickGeneration());
+}
+
+void PluginEditorContent::refreshGrooveLibrary()
+{
+    libraryGrooves = GrooveSession::library();
+    std::vector<GrooveBrowser::Row> rows;
+    for (const auto& groove : libraryGrooves)
+        rows.push_back({groove.id, groove.name, groove.bpm, groove.meter(), GroovePreview(groove, mappedSampleGroups)});
+    grooveBrowser.setRows(std::move(rows), processorRef.grooves.current().id);
+}
+
+void PluginEditorContent::stopGroove()
+{
+    if (!auditioningCurrent && auditionedGroove.isEmpty()) return;
+    processorRef.groovePlayer.publish(nullptr);
+    auditionRequest = 0;
+    auditionedGroove.clear();
+    auditioningCurrent = false;
+    groovePanel.setPlaying(false);
+    grooveBrowser.setPlaying({});
+}
+
+void PluginEditorContent::toggleGroove(const GroovePattern& pattern, bool current)
+{
+    const bool alreadyPlaying = current ? auditioningCurrent
+                                        : !auditioningCurrent && auditionedGroove == pattern.id;
+    stopGroove();
+    if (alreadyPlaying || pattern.notes.empty()) return;
+    if (current)
+        auditionRequest = processorRef.groovePlayer.publish(&pattern);
+    else
+    {
+        auto preview = pattern;
+        preview.followsProjectBpm = false;
+        auditionRequest = processorRef.groovePlayer.publish(&preview);
+    }
+    auditioningCurrent = current;
+    auditionedGroove = pattern.id;
+    groovePanel.setPlaying(current);
+    grooveBrowser.setPlaying(current ? juce::String() : pattern.id);
+}
+
+void PluginEditorContent::timerCallback(int timerId)
+{
+    if (timerId == triggerHighlightTimerId)
+    {
+        if (sampleReplacementSlot >= 0)
+            refreshSamplePickerActivity();
+        for (int group = 0; group < static_cast<int>(mappedSampleGroups.size()); ++group)
+        {
+            const auto& pitch = mappedSampleGroups[static_cast<size_t>(group)];
+            sampleGrid.setGroupPlaying(group, processorRef.isSamplePitchTriggered(pitch.slot, pitch.sourceGroup));
+        }
+        return;
+    }
     if (timerId == shakeFallbackTimerId)
     {
         updateShakeMode();
         const double nowMs = juce::Time::getMillisecondCounterHiRes();
         if (shakeSessionActive && liveMidiListening)
         {
+            const int source = mappedSampleGroups[static_cast<size_t>(liveMidiGroup)].sourceGroup;
             shakeGesture.finishFallback(nowMs, static_cast<float>(getWidth()),
-                                        processorRef.getVelocityGroupRange(liveMidiNotes[0], 3), hasPreviousShakeDownStarted(),
+                                        processorRef.getVelocityGroupRange(source, 3), hasPreviousShakeDownStarted(),
                                         [this] (const ShakeGesture::Hit& hit)
             {
                 return acceptShakeHit(hit);
@@ -2270,28 +2028,10 @@ void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
         scheduleShakeFallback(nowMs);
         return;
     }
-#if JUCE_DEBUG
-    using TraceEvent = AudioPluginAudioProcessor::InputControlTraceEvent;
-    const auto* instance = static_cast<const void*>(&processorRef);
-    const auto dropped = processorRef.drainInputControlTrace([instance] (const TraceEvent& event)
-    {
-        const auto* kind = event.kind == TraceEvent::Kind::onset ? "onset"
-            : event.kind == TraceEvent::Kind::suppressedRetrigger ? "retrigger-suppressed"
-            : event.kind == TraceEvent::Kind::localNoteOn ? "local-note-on" : "incoming-note-on";
-        const auto audioMs = event.sampleRate > 0.0 ? event.frame * 1000.0 / event.sampleRate : 0.0;
-        auto line = juce::String::formatted(
-            "instance=%p %s frame=%llu audioMs=%.3f note=%d velocity=%d trackMidi=%d",
-            instance, kind, static_cast<unsigned long long>(event.frame), audioMs,
-            event.note, event.velocity, static_cast<int>(event.trackMidi));
-        if (event.peak > 0.0f)
-            line += juce::String::formatted(" peakDbfs=%.1f", juce::Decibels::gainToDecibels(event.peak));
-        else
-            line += juce::String::formatted(" channel=%d", event.channel);
-        logInputControl(line);
-    });
-    if (dropped != 0)
-        logInputControl(juce::String::formatted("instance=%p dropped=%u", instance, static_cast<unsigned>(dropped)));
-#endif
+    refreshGroove();
+    updateGrooveClock();
+    if (processorRef.isPlaybackBypassed()
+        || (auditionRequest && !processorRef.groovePlayer.isRequested(auditionRequest))) stopGroove();
     if (const auto result = abletonMidiBridge.poll())
     {
         midiInsertButton.setButtonText(result->wasOk() ? "ADDED" : "ADD MIDI");
@@ -2307,9 +2047,7 @@ void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
         midiInsertFeedbackUntilMs = 0.0;
         midiInsertButton.setButtonText("ADD MIDI");
     }
-    const auto& groups = processorRef.getSampleGroups();
-    for (int group = 0; group < static_cast<int>(groups.size()); ++group)
-        sampleGrid.setGroupPlaying(group, processorRef.getSamplePlayheadProgress(group) >= 0.0f);
+    refreshSampleMidiMap();
     updateShakeMode(true);
     updateSampleTrimInputs();
     if (!sampleLoopBpmValueInput.editing()
@@ -2321,22 +2059,7 @@ void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
     sampleTempoSyncButton.setAlpha(tempoSynced ? 1.0f : 0.6f);
     sampleLoopModeButton.setButtonText(sampleLoopModeButton.getToggleState()
         ? "SPEED + PITCH" : "PRESERVE PITCH");
-    const auto revision = processorRef.getNoiseImportRevision();
-    if (revision != displayedNoiseRevision)
-    {
-        displayedNoiseRevision = revision;
-        const auto names = processorRef.getAvailableNoiseNames();
-        if (names != displayedNoiseNames)
-        {
-            displayedNoiseNames = names;
-            noiseSourceSelector.clear(juce::dontSendNotification);
-            noiseSourceSelector.addItem("Upload file", uploadNoiseItemId);
-            for (int i = 0; i < names.size(); ++i)
-                if (names[i].isNotEmpty())
-                    noiseSourceSelector.addItem(names[i], i + 1);
-            noiseSourceAttachment->sendInitialUpdate();
-        }
-    }
+    noisePanel->refreshSources();
     if (pendingApplyToAllParameter != nullptr)
     {
         auto* parameter = pendingApplyToAllParameter;
@@ -2352,12 +2075,12 @@ void AudioPluginAudioProcessorEditor::timerCallback(int timerId)
 }
 
 //==============================================================================
-void AudioPluginAudioProcessorEditor::paint (juce::Graphics& g)
+void PluginEditorContent::paint (juce::Graphics& g)
 {
-    g.fillAll(juce::Colour(0xffcdd0c3));
+    g.fillAll(editorBackground);
 }
 
-void AudioPluginAudioProcessorEditor::resized()
+void PluginEditorContent::resized()
 {
     onboardingModal.setBounds(getLocalBounds());
 
@@ -2398,36 +2121,15 @@ void AudioPluginAudioProcessorEditor::resized()
                         label.getBottom() + valueLabelGap, valueInputWidth, valueInputHeight);
     };
 
-    placeKnobWithLabel(rzhavSlider, rzhavLabel, editorPadding, 222);
-    placeKnobWithLabel(sustainSlider, sustainLabel, editorPadding + 81, 222);
-    placeKnobWithLabel(transientFadeSlider, transientFadeLabel, editorPadding + 162, 222);
-    placeKnobWithLabel(ottSlider, ottLabel, editorPadding + 243, 222);
     const auto contentBounds = getLocalBounds().reduced(editorPadding);
+    grooveHeader.setBounds(contentBounds.getX(), contentBounds.getY(), contentBounds.getWidth(), 42);
     const int noisePanelWidth = juce::roundToInt(contentBounds.getWidth() * 0.3f);
     const int noisePanelHeight = juce::roundToInt(contentBounds.getHeight() * 0.6f);
     const juce::Rectangle<int> noiseBounds(contentBounds.getRight() - noisePanelWidth,
                                           contentBounds.getBottom() - noisePanelHeight,
                                           noisePanelWidth, noisePanelHeight);
-    if (noisePanelSurface != nullptr)
-        noisePanelSurface->setBounds(noiseBounds);
-    const int noiseLeft = noiseBounds.getX() + editorPadding;
-    const int noiseWidth = noiseBounds.getWidth() - editorPadding * 2;
-    const int noiseTop = noiseBounds.getY();
-    noiseSourceLabel.setBounds(noiseLeft, noiseTop + 52, noiseWidth, 20);
-    noiseSourceSelector.setBounds(noiseLeft, noiseTop + 72, noiseWidth, 24);
-    noiseWaveform.setBounds(noiseLeft - 6, noiseTop + 98, noiseWidth + 12, 40);
-    noiseTriggerLabel.setBounds(noiseLeft, noiseTop + 140, noiseWidth, 20);
-    noiseTriggerSelector.setBounds(noiseLeft, noiseTop + 160, noiseWidth, 24);
-    constexpr int noiseSliderGap = 18;
-    const int noiseHalfWidth = (noiseWidth - noiseSliderGap) / 2;
-    const int releaseLeft = noiseLeft + noiseHalfWidth + noiseSliderGap;
-    noiseLabel.setBounds(noiseLeft, noiseTop + 186, noiseHalfWidth, 20);
-    noiseGainSlider.setBounds(noiseLeft - 8, noiseTop + 206, noiseHalfWidth + 16, 24);
-    noiseReleaseLabel.setBounds(releaseLeft, noiseTop + 186, noiseHalfWidth, 20);
-    noiseReleaseSlider.setBounds(releaseLeft - 8, noiseTop + 206, noiseHalfWidth + 16, 24);
-    noiseModulationLabel.setBounds(noiseLeft, noiseTop + 232, noiseWidth / 2, 20);
-    noiseFollowLabel.setBounds(noiseLeft + noiseWidth / 2, noiseTop + 232, noiseWidth / 2, 20);
-    noiseModulationSlider.setBounds(noiseLeft - 8, noiseTop + 252, noiseWidth + 16, 24);
+    if (noisePanel != nullptr)
+        noisePanel->setBounds(noiseBounds);
 
     const int gridWidth = juce::jmax(0, juce::jmin(
         juce::roundToInt(contentBounds.getWidth() * 0.4f),
@@ -2435,6 +2137,22 @@ void AudioPluginAudioProcessorEditor::resized()
     const int gridHeight = juce::roundToInt(contentBounds.getHeight() * 0.7f);
     sampleGrid.setBounds(contentBounds.getCentreX() - gridWidth / 2,
                          contentBounds.getBottom() - gridHeight, gridWidth, gridHeight);
+    sampleReplacementPicker.setBounds(sampleGrid.getBounds());
+    grooveBrowser.setBounds(sampleGrid.getBounds());
+    const int leftWidth = juce::jmax(0, sampleGrid.getX() - sectionGap - contentBounds.getX());
+    groovePanel.setBounds(contentBounds.getX(), sampleGrid.getY(), leftWidth, gridHeight / 3);
+    const int knobCentreY = groovePanel.getBottom() + sectionGap + knobSize / 2;
+    const auto placeGlobalKnob = [&] (juce::Slider& slider, juce::Label& label, int index)
+    {
+        const int left = contentBounds.getX() + leftWidth * index / 4;
+        const int right = contentBounds.getX() + leftWidth * (index + 1) / 4;
+        placeKnobWithLabel(slider, label, (left + right - labelWidth) / 2, knobCentreY);
+        label.setBounds(left, label.getY(), right - left, labelHeight);
+    };
+    placeGlobalKnob(rzhavSlider, rzhavLabel, 0);
+    placeGlobalKnob(sustainSlider, sustainLabel, 1);
+    placeGlobalKnob(transientFadeSlider, transientFadeLabel, 2);
+    placeGlobalKnob(ottSlider, ottLabel, 3);
 
     const int modalHeight = getHeight() * 7 / 10;
     const auto modalBounds = juce::Rectangle<int>(
@@ -2576,4 +2294,83 @@ void AudioPluginAudioProcessorEditor::resized()
             closeButtonSize);
 
 
+}
+
+void PluginEditorContent::updateNativeViewBounds()
+{
+#if JUCE_MAC
+    if (trackpadPlayView != nullptr)
+        trackpadPlayView->updateNativeBounds();
+#endif
+}
+
+AudioPluginAudioProcessorEditor::AudioPluginAudioProcessorEditor(AudioPluginAudioProcessor& processor)
+    : juce::AudioProcessorEditor(&processor), content(processor), zoomPercent(loadEditorZoom())
+{
+    addAndMakeVisible(content);
+    content.addMouseListener(this, false);
+    setZoomPercent(zoomPercent);
+}
+
+AudioPluginAudioProcessorEditor::~AudioPluginAudioProcessorEditor()
+{
+    content.removeMouseListener(this);
+}
+
+void AudioPluginAudioProcessorEditor::setZoomPercent(int percent)
+{
+    zoomPercent = percent;
+    setSize((editorWidth * percent + 50) / 100, (editorHeight * percent + 50) / 100);
+}
+
+void AudioPluginAudioProcessorEditor::resized()
+{
+    if (getWidth() <= 0 || getHeight() <= 0)
+        return;
+
+    // Some hosts constrain the window. Fit the same logical canvas inside
+    // the bounds they grant, using one scale for both axes.
+    const float scale = juce::jmin(zoomPercent / 100.0f,
+                                   getWidth() / float(editorWidth),
+                                   getHeight() / float(editorHeight));
+    const float x = (getWidth() - editorWidth * scale) * 0.5f;
+    const float y = (getHeight() - editorHeight * scale) * 0.5f;
+    content.setTransform(juce::AffineTransform::scale(scale).translated(x, y));
+    content.updateNativeViewBounds();
+}
+
+void AudioPluginAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    g.fillAll(editorBackground);
+}
+
+void AudioPluginAudioProcessorEditor::setScaleFactor(float scale)
+{
+    juce::AudioProcessorEditor::setScaleFactor(scale);
+    content.updateNativeViewBounds();
+}
+
+void AudioPluginAudioProcessorEditor::visibilityChanged()
+{
+    content.visibilityChanged();
+}
+
+void AudioPluginAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
+{
+    if (!event.mods.isPopupMenu())
+        return;
+
+    juce::PopupMenu menu;
+    for (const auto percent : zoomPresets)
+        menu.addItem(percent, juce::String(percent) + "%", true, percent == zoomPercent);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(content).withMousePosition(),
+        [editor = juce::Component::SafePointer<AudioPluginAudioProcessorEditor>(this)] (int percent)
+        {
+            if (editor != nullptr && percent != 0)
+            {
+                saveEditorZoom(percent);
+                editor->setZoomPercent(percent);
+            }
+        });
 }

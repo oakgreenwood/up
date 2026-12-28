@@ -14,6 +14,7 @@ struct ZoneInfo
 // Metadata for a sample: zones parsed from your JSON
 struct SampleMetadata
 {
+    juce::String name;
     double sampleRate = 48000.0;
     double lengthSec  = 0.0;
     bool hasTransientJson = false;

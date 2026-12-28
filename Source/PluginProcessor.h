@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -13,10 +14,12 @@
 #include "Effects/SampleSpectrum.h"
 #include "Effects/NoiseSidechain.h"
 #include "Playback/BackgroundNoisePlayer.h"
+#include "Playback/MetronomeClickPlayer.h"
 #include "Playback/InputTrigger.h"
 #include "Midi/MidiNoteActivityState.h"
 #include "Midi/ShakeMidiState.h"
 #include "Midi/ShakeMidiTake.h"
+#include "Midi/GroovePlayer.h"
 #include "PercussionSynthesiser.h"
 #include "Parameters/SampleSpecificParameterState.h"
 #include "Parameters/SampleSpecificRealtimeCache.h"
@@ -80,6 +83,13 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     const std::vector<PercussionSampleLibrary::SampleGroupInfo>& getSampleGroups() const noexcept;
+    const std::vector<PercussionSampleLibrary::NumberedSample>& getNumberedSamples() const noexcept { return numberedSamples; }
+    std::vector<PercussionSampleLibrary::MappedSampleGroup> getMappedSampleGroups() const;
+    bool replaceSample(int slot, int source);
+    uint32_t getSampleMapRevision() const noexcept { return sampleMapRevision.load(std::memory_order_acquire); }
+    uint32_t previewSample(int source, bool held = false) noexcept;
+    bool isSamplePitchTriggered(int slot, int sourceGroup) const noexcept;
+    bool isSampleTriggeredFromMidi(int source) const noexcept;
     const PercussionSound* getRepresentativeSampleSound(
         int groupIndex, SampleDirection direction = SampleDirection::none) const noexcept;
     const PercussionSound::Waveform* getSampleWaveform(int groupIndex) const noexcept;
@@ -91,6 +101,8 @@ public:
     bool isSampleGroupWarpMarked(int groupIndex) const noexcept;
     double getSampleGroupOriginalBpm(int groupIndex) const noexcept;
     double getProjectBpm() const noexcept { return hostTempo.getBpm(); }
+    uint32_t getMetronomeClickGeneration() const noexcept
+    { return metronomeClickGeneration.load(std::memory_order_relaxed); }
     int getSelectedSampleGroupIndex() const noexcept;
     // Message-thread selection; synchronizes the host-visible parameters.
     void setSelectedSampleGroupIndex(int groupIndex);
@@ -102,11 +114,8 @@ public:
         return note >= 0 && note < 128
             ? incomingNoteOnGenerations[static_cast<size_t>(note)].load(std::memory_order_relaxed) : 0;
     }
-    bool isSampleGroupDirectional(int groupIndex) const noexcept;
-    uint32_t getDownPlaybackGeneration(int rootNote) const noexcept
-    { return sampler.getDownPlaybackGeneration(rootNote); }
-    juce::Range<int> getVelocityGroupRange(int rootNote, int groupIndex) const noexcept
-    { return sampler.getVelocityGroupRange(rootNote, groupIndex); }
+    uint32_t getDownPlaybackGeneration(int midiNote) const noexcept { return sampler.getDownPlaybackGeneration(midiNote); }
+    juce::Range<int> getVelocityGroupRange(int sourceGroup, int layer) const noexcept;
     // Message-thread-only live-play control.
     void setLivePlayNotes(int primaryNote, int alternateNote = -1, int accentNote = -1) noexcept
     { shakeMidi.setTarget(primaryNote, alternateNote, accentNote); }
@@ -121,26 +130,6 @@ public:
         { return session == other.session && reset == other.reset; }
     };
     InputControlMidiTarget getInputControlMidiTarget() const noexcept;
-#if JUCE_DEBUG
-    struct InputControlTraceEvent
-    {
-        enum class Kind { onset, suppressedRetrigger, localNoteOn, incomingNoteOn };
-        Kind kind;
-        uint64_t frame;
-        double sampleRate;
-        float peak;
-        int note, velocity, channel;
-        bool trackMidi;
-    };
-    // Message thread only. All formatting and logging happen in the editor.
-    template <typename Callback>
-    uint32_t drainInputControlTrace(Callback&& callback)
-    {
-        const auto read = inputControlTraceFifo.read(static_cast<int>(inputControlTrace.size()));
-        read.forEach([&] (int index) { callback(inputControlTrace[static_cast<size_t>(index)]); });
-        return inputControlTraceDropped.exchange(0, std::memory_order_relaxed);
-    }
-#endif
     // The MIDI worker is the only consumer. A disabled target drains stale hits.
     template <typename Callback>
     void forEachInputControlVelocity(const InputControlMidiTarget& target, Callback&& callback)
@@ -165,6 +154,10 @@ public:
     bool triggerLivePlay(int velocity, size_t noteIndex) noexcept { return shakeMidi.trigger(velocity, noteIndex); }
     bool auditionSample(int note) noexcept
     { return !isPlaybackBypassed() && padAudition.triggerNote(note, 100); }
+    uint32_t startSampleAudition(int note) noexcept
+    { return isPlaybackBypassed() ? 0 : padAudition.startHeldNote(note, 100); }
+    void releaseSampleAudition(uint32_t hold) noexcept { padAudition.releaseHeldNote(hold); }
+    void cancelSampleAuditions() noexcept { padAudition.cancelAuditions(); }
     uint32_t getShakeResetGeneration() const noexcept { return shakeMidi.getResetGeneration(); }
     int getLoosePercent() const noexcept { return sampler.getLoosePercent(); }
     void setLoosePercent(int amount);
@@ -189,6 +182,9 @@ public:
     }
     void requestShakeSequenceReset() noexcept { shakeSequenceResetRequested.store(true, std::memory_order_release); }
     bool isPlaybackBypassed() const noexcept { return samplePlaybackBypassed.load(std::memory_order_relaxed); }
+    GrooveSession grooves;
+    GroovePlayer groovePlayer;
+    std::atomic<int> grooveMeter {(4 << 8) | 4};
     bool hasRecordedShakeMidi() const noexcept { return shakeMidiTake.hasTake(); }
     ShakeMidiTake::Status getRecordedMidiStatus() const noexcept { return shakeMidiTake.getStatus(); }
     // Message thread only; writes a snapshot of the current take's published notes.
@@ -217,20 +213,22 @@ private:
     juce::VST3ClientExtensions* getVST3ClientExtensions() override { return this; }
     bool getPluginHasMainInput() const override { return false; }
     void collectInputTriggers(const juce::AudioBuffer<float>&, int channels, uint64_t target, double nowMs) noexcept;
-#if JUCE_DEBUG
-    void traceInputControl(InputControlTraceEvent::Kind, int position, int note, int velocity,
-                           int channel, bool trackMidi, float peak = 0.0f) noexcept;
-#endif
     void addPercussionVoices();
     void updateVoiceSharedState();
     void refreshFormantBypassTarget() noexcept;
     void reportFormantLatency();
-    void timerCallback() override { reportFormantLatency(); }
+    void timerCallback() override;
+    uint64_t reportedGrooveRevision = 0;
     void clampSelectedSampleGroupIndex() noexcept;
     void parameterChanged(const juce::String& parameterId, float value) override;
     void synchroniseSelectedSampleParameters();
     void storeSampleSpecificCache();
     void rebuildSampleSpecificCache();
+    using SampleAssignments = std::array<int, 128>;
+    void collectNumberedSamples();
+    bool applySampleAssignments(const SampleAssignments&);
+    void writeSampleAssignments(juce::ValueTree&) const;
+    void restoreSampleAssignments(const juce::ValueTree&);
 
     //==============================================================================
     std::atomic<bool> warpEnabledAtomic { true };
@@ -239,6 +237,8 @@ private:
     OttProcessor ottProcessor;
     std::atomic<float>* ottAmountParam = nullptr;
     BackgroundNoisePlayer backgroundNoise;
+    MetronomeClickPlayer metronome;
+    std::atomic<uint32_t> metronomeClickGeneration { 0 };
     std::atomic<float>* noiseSourceParam = nullptr;
     std::atomic<float>* noiseGainParam = nullptr;
     std::atomic<float>* noiseModulationParam = nullptr;
@@ -271,12 +271,6 @@ private:
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
     std::atomic<uint64_t> inputControlTarget { 0 };
     std::atomic<uint32_t> inputControlResetGeneration { 0 };
-#if JUCE_DEBUG
-    uint64_t inputControlTraceFrame = 0;
-    std::array<InputControlTraceEvent, 129> inputControlTrace {};
-    juce::AbstractFifo inputControlTraceFifo { static_cast<int>(inputControlTrace.size()) };
-    std::atomic<uint32_t> inputControlTraceDropped { 0 };
-#endif
     static_assert(std::atomic<bool>::is_always_lock_free);
     static_assert(std::atomic<int>::is_always_lock_free);
     std::atomic<int> virtualMidiInput { 0 };
@@ -288,6 +282,12 @@ private:
     };
     std::atomic<bool> shakeSequenceResetRequested { false };
     std::vector<PercussionSampleLibrary::SampleGroupInfo> sampleGroups;
+    std::vector<PercussionSampleLibrary::NumberedSample> numberedSamples;
+    // Only editor and host state threads use this lock and the editable map.
+    mutable std::mutex sampleAssignmentMutex;
+    SampleAssignments sampleAssignments {};
+    std::vector<PercussionSampleLibrary::MappedSampleGroup> mappedSampleGroups;
+    std::atomic<uint32_t> sampleMapRevision { 0 };
     std::atomic<int> selectedSampleGroupIndex { -1 };
     SampleSpecificParameterState sampleSpecificParameters;
     SampleSpecificRealtimeCache sampleSpecificCache;

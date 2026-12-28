@@ -174,6 +174,9 @@ std::unique_ptr<SampleMetadata> loadMetadataForResource(const juce::String& wavR
     auto& obj = *jsonVar.getDynamicObject();
     auto meta = std::make_unique<SampleMetadata>();
     meta->hasTransientJson = true;
+    const auto& name = obj.getProperty("name");
+    if (name.isString())
+        meta->name = name.toString().trim();
 
     // JUCE 7 style: no default in getProperty
     if (obj.hasProperty("sampleRate"))

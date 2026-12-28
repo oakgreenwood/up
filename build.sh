@@ -41,6 +41,12 @@ sudo mkdir -p "${INSTALL_DIR}"
 sudo rm -rf -- "${DEST_VST}"
 sudo cp -R "${SOURCE_VST}" "${INSTALL_DIR}/"
 
+factory_dir="${HOME}/Library/Application Support/shroomnoise/ulichpercs/Grooves/Factory"
+mkdir -p "${factory_dir}"
+for pattern in "${PROJECT_DIR}"/grooves/Factory/*.mid; do
+    if [[ -f "${pattern}" ]]; then cp "${pattern}" "${factory_dir}/"; fi
+done
+
 echo "Installed:"
 echo "  ${DEST_VST}"
 

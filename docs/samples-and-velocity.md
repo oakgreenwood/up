@@ -6,7 +6,7 @@ For transient JSON or note-off behavior, also read
 
 ## Loading And Naming
 
-`juce_add_binary_data` embeds `samples/*.wav`; the CMake glob excludes `*.wav.asd`.
+`juce_add_binary_data` embeds `audio/samples/*.wav`; the CMake glob excludes `*.wav.asd`.
 The parser strips BinaryData's `samples_` prefix, then accepts a numeric note
 index `N` with optional `vX` (velocity group), `nY` (variation), and `pZ` (pitch
 slot), e.g. `1_v2_n3_p1.wav`. Each omitted optional index defaults to `1`.
@@ -37,6 +37,15 @@ velocity 64, or the nearest populated layer if that one is empty. Directional
 groups also show a separate waveform for each available direction, applying
 the same selection rule to that direction's loaded files.
 
+RP lists one entry per loaded sample number. Its label uses the first nonempty
+`name` from a loaded variation's transient JSON, with the filename number as
+fallback. The chosen sample starts at the destination's first MIDI note and
+brings every pitch, direction, velocity layer, and numbered variation. Each
+pitch keeps its bundled WAV levels, velocity-layer gain curve, and saved Gain
+setting. The difference in MIDI range width shifts later numbered pads and
+preserves gaps between them. Accent aliases follow the new directional roots.
+The source remains available at its own slot and in the picker.
+
 `getEmbeddedSampleGroups()` shares the loader's resource-name collection and
 pitch-slot mapping to inventory numbered noise-trigger choices before APVTS is
 constructed. It does not decode audio. Noise trigger selection uses the group's
@@ -50,7 +59,7 @@ See [noise modulation](playback-warp-and-transients.md#noise-pump--follow).
 
 ## Velocity Inventory And Selection
 
-Current `samples/*.wav` inventory:
+Current `audio/samples/*.wav` inventory:
 
 The warp/loop flags and optional original BPM come from each sample's transient
 JSON. Every bundled `warp=true` source—sample groups 13, 20, and 22–25—
@@ -82,6 +91,11 @@ One variation plays on every hit, and two alternate. Files that share an `n`
 value in the same pool share its count. Once that value is selected, its file
 is chosen uniformly. Normal down hits and accents share the down pool.
 
+The groove metronome applies the same weighted rule to two independent pools
+from `audio/metronome/*.wav`. Each filename stem ending in `High` is one
+downbeat variation, and each ending in `Base` is one variation for the other
+beats. The suffix match is case-insensitive.
+
 ## Alternating Directions
 
 Directional MIDI notes select fixed directions, independently of playback
@@ -93,7 +107,9 @@ separate groups. Note-off tracks each actual input note independently. Velocity
 and variation selection remain independent for each direction.
 Pad audition cycles through the mapped notes for its pitch slots on successive
 clicks, using U then D for each directional slot. Each hit uses velocity 100 and
-the ordinary layer and numbered-variation selection rules.
+the ordinary layer and numbered-variation selection rules. A mouse press keeps
+the note held for the chosen variation, so its JSON determines whether it uses
+note-off release and whether it loops.
 
 The first SHAKE hit defines the up direction for the session from the opening
 displacement. The opposite direction is down.

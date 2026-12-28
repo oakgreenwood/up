@@ -40,12 +40,20 @@ jobs:
           }
           Get-ChildItem symbols
 
+      - name: Stage Windows installer and groove library
+        shell: pwsh
+        run: |
+          $dist = "build-win/ulichperc_artefacts/Release/VST3"
+          Copy-Item packaging/install-windows.ps1 -Destination $dist
+          if (Test-Path grooves/Factory) {
+            Copy-Item grooves/Factory -Destination $dist -Recurse
+          }
+          Copy-Item symbols -Destination $dist -Recurse
+
       - name: Upload VST3 artifact
         uses: actions/upload-artifact@v4
         with:
           name: ulichnayapercussiya-vst3-windows
-          path: |
-            build-win/ulichperc_artefacts/Release/VST3/ulichnayapercussiya.vst3
-            symbols/*.pdb
+          path: build-win/ulichperc_artefacts/Release/VST3/
           if-no-files-found: error
           retention-days: 14

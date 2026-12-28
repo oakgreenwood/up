@@ -1,10 +1,19 @@
 #include "PercussionSynthesiser.h"
 #include "PercussionVoice.h"
 #include "Effects/SampleEqualiser.h"
+#include "SampleLibrary/SampleVariationSelection.h"
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+
+namespace
+{
+bool isAudition(PercussionSynthesiser::NoteInput input) noexcept
+{
+    return input == PercussionSynthesiser::NoteInput::padAudition
+        || input == PercussionSynthesiser::NoteInput::replacementPreview;
+}
+}
 
 void PercussionSynthesiser::renderAudioRange(juce::AudioBuffer<float>& output, int start, int count)
 {
@@ -17,10 +26,51 @@ void PercussionSynthesiser::renderAudioRange(juce::AudioBuffer<float>& output, i
         renderVoices(output, start, count);
 }
 
-void PercussionSynthesiser::dispatchMidi(const juce::MidiMessage& message)
+void PercussionSynthesiser::stopGrooveVoices()
 {
+    // Groove auditions use channel 15; the grid's audition scheduler uses 16.
+    for (auto* voice : voices)
+        if (auto* percussion = dynamic_cast<PercussionVoice*>(voice);
+            percussion && percussion->isAuditionVoice() && voice->isPlayingChannel(15))
+            stopVoice(voice, 0.0f, false);
+}
+
+void PercussionSynthesiser::dispatchMidi(const juce::MidiMessage& message, NoteInput input)
+{
+    if (message.isNoteOn())
+    {
+        startPercussionNote(message.getChannel(), message.getNoteNumber(), message.getFloatVelocity(), input);
+        return;
+    }
+    if (message.isNoteOff())
+    {
+        releasePercussionNote(message.getChannel(), message.getNoteNumber(), message.getFloatVelocity(),
+                              true, isAudition(input));
+        return;
+    }
     const juce::ScopedLock guard(lock);
     handleMidiEvent(message);
+}
+
+void PercussionSynthesiser::publishMidiMap(const MidiMap& map) noexcept
+{
+    midiMaps[writerMidiMap] = map;
+    writerMidiMap = pendingMidiMap.exchange(writerMidiMap | pendingMapFlag, std::memory_order_acq_rel)
+                  & ~pendingMapFlag;
+}
+
+bool PercussionSynthesiser::adoptMidiMap() noexcept
+{
+    if ((pendingMidiMap.load(std::memory_order_acquire) & pendingMapFlag) == 0)
+        return false;
+
+    audioMidiMap = pendingMidiMap.exchange(audioMidiMap, std::memory_order_acq_rel) & ~pendingMapFlag;
+    return true;
+}
+
+PercussionSynthesiser::MidiRoute PercussionSynthesiser::getMidiRoute(int note) const noexcept
+{
+    return note >= 0 && note < 128 ? midiMaps[audioMidiMap][static_cast<size_t>(note)] : MidiRoute {};
 }
 
 bool PercussionSynthesiser::hasActiveVoices() const noexcept
@@ -53,7 +103,6 @@ juce::Range<int> PercussionSynthesiser::getVelocityGroupRange(int rootNote, int 
 
 void PercussionSynthesiser::clearLayerMappings()
 {
-    directionalNoteRoots.fill(-1);
     registeredByMidiNote.clear();
     noteLayers.clear();
     resetPlaybackSequence();
@@ -254,41 +303,7 @@ PercussionSynthesiser::VariationChoice PercussionSynthesiser::chooseVariation(
     if (pool == nullptr)
         return {};
 
-    const auto& variations = pool->variations;
-    const int count = static_cast<int>(variations.size());
-    if (count == 1)
-        return { pool, 0 };
-
-    auto fewestPlays = std::numeric_limits<std::uint64_t>::max();
-    for (int i = 0; i < count; ++i)
-        if (i != pool->lastChoice)
-            fewestPlays = std::min(fewestPlays, variations[static_cast<size_t>(i)].playCount);
-
-    // Weight by the gap from the least-played eligible variation so the bias
-    // stays the same as the overall play counts grow.
-    const auto weight = [&] (int index) noexcept
-    {
-        const auto plays = variations[static_cast<size_t>(index)].playCount;
-        return 1.0 / (1.0 + static_cast<double>(plays - fewestPlays));
-    };
-
-    double totalWeight = 0.0;
-    for (int i = 0; i < count; ++i)
-        if (i != pool->lastChoice)
-            totalWeight += weight(i);
-
-    double draw = rng.nextDouble() * totalWeight;
-    int choice = -1;
-    for (int i = 0; i < count; ++i)
-    {
-        if (i == pool->lastChoice)
-            continue;
-        choice = i;
-        draw -= weight(i);
-        if (draw < 0.0)
-            break;
-    }
-    return { pool, choice };
+    return { pool, SampleVariationSelection::choose(pool->variations, pool->lastChoice, rng) };
 }
 
 void PercussionSynthesiser::rememberPlayedGroup(int midiNote, SampleDirection direction, double timeMs) noexcept
@@ -307,11 +322,12 @@ juce::SynthesiserVoice* PercussionSynthesiser::findVoiceToSteal(
         {
             const auto opposite = sound->getDirection() == SampleDirection::up
                 ? SampleDirection::down : SampleDirection::up;
+            const int slot = getMidiRoute(midiNoteNumber).slot;
             // Preserve opposite-direction fades whenever another victim exists.
             juce::SynthesiserVoice* oldest = nullptr;
             for (auto* voice : voices)
                 if (auto* percussion = dynamic_cast<PercussionVoice*>(voice))
-                    if (!percussion->isPlayingDirectionalSample(getGroupRootNote(midiNoteNumber), opposite)
+                    if (!percussion->isPlayingDirectionalSample(slot, sound->getMidiRootNote(), opposite)
                         && voice->canPlaySound(soundToPlay))
                         if (oldest == nullptr || voice->wasStartedBefore(*oldest))
                             oldest = voice;
@@ -324,6 +340,36 @@ juce::SynthesiserVoice* PercussionSynthesiser::findVoiceToSteal(
 
 void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float velocity)
 {
+    startPercussionNote(midiChannel, midiNoteNumber, velocity, NoteInput::midi);
+}
+
+void PercussionSynthesiser::noteOff(int midiChannel, int midiNoteNumber, float velocity, bool allowTailOff)
+{
+    releasePercussionNote(midiChannel, midiNoteNumber, velocity, allowTailOff, false);
+}
+
+void PercussionSynthesiser::releasePercussionNote(int midiChannel, int midiNoteNumber, float velocity,
+                                                 bool allowTailOff, bool audition)
+{
+    const juce::ScopedLock guard(lock);
+    // The voice keeps the physical key it started on across map changes.
+    for (auto* voice : voices)
+        if (voice->getCurrentlyPlayingNote() == midiNoteNumber && voice->isPlayingChannel(midiChannel))
+        {
+            auto* percussion = dynamic_cast<PercussionVoice*>(voice);
+            if (percussion != nullptr && percussion->isAuditionVoice() != audition)
+                continue;
+            voice->setKeyDown(false);
+            if (audition || (!voice->isSustainPedalDown() && !voice->isSostenutoPedalDown()))
+                stopVoice(voice, velocity, allowTailOff);
+            else if (percussion != nullptr)
+                percussion->clearTriggerActivity();
+        }
+}
+
+void PercussionSynthesiser::startPercussionNote(int midiChannel, int midiNoteNumber,
+                                               float velocity, NoteInput input)
+{
     const juce::ScopedLock sl(lock);
 
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
@@ -331,19 +377,15 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
         && (idleFrames >= sequenceTimeoutFrames || nowMs - lastPlayedTimeMs >= 4000.0))
         resetPlaybackSequence();
 
-    VariationChoice variation;
-    SampleDirection direction = SampleDirection::none;
-
-    const int rootNote = getGroupRootNote(midiNoteNumber);
-    const auto it = noteLayers.find(rootNote);
-    if (it != noteLayers.end())
-    {
-        const int midiVelocity = velocityToMidi(velocity);
-        const int groupIdx = chooseGroupForVelocity(it->second, midiVelocity);
-        if (it->second.hasDirectionalSamples)
-            direction = midiNoteNumber == rootNote ? SampleDirection::up : SampleDirection::down;
-        variation = chooseVariation(it->second, groupIdx, direction);
-    }
+    const bool preview = input == NoteInput::replacementPreview;
+    const bool audition = isAudition(input);
+    const auto route = preview ? MidiRoute { -1, midiNoteNumber } : getMidiRoute(midiNoteNumber);
+    const auto it = noteLayers.find(route.sourceRoot);
+    if (it == noteLayers.end())
+        return;
+    const auto direction = preview && it->second.hasDirectionalSamples ? SampleDirection::up : route.direction;
+    const int groupIdx = chooseGroupForVelocity(it->second, velocityToMidi(velocity));
+    const auto variation = chooseVariation(it->second, groupIdx, direction);
 
     if (variation.pool != nullptr)
     {
@@ -358,12 +400,10 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
         for (auto* voice : voices)
             if (voice->getCurrentlyPlayingNote() == midiNoteNumber && voice->isPlayingChannel(midiChannel))
             {
-                // An opposite-direction voice retains its output until the new hit
-                // reaches the same effect latency, then fades independently.
-                if (opposite != SampleDirection::none)
-                    if (auto* percussion = dynamic_cast<PercussionVoice*>(voice))
-                        if (percussion->isPlayingDirectionalSample(rootNote, opposite))
-                            continue;
+                if (const auto* percussion = dynamic_cast<const PercussionVoice*>(voice);
+                    percussion != nullptr && (percussion->isAuditionVoice() != audition
+                        || percussion->isPlayingDirectionalSample(route.slot, route.sourceRoot, opposite)))
+                    continue;
                 stopVoice(voice, 1.0f, true);
             }
 
@@ -377,40 +417,21 @@ void PercussionSynthesiser::noteOn(int midiChannel, int midiNoteNumber, float ve
                 for (auto* activeVoice : voices)
                     if (activeVoice != voice)
                         if (auto* percussion = dynamic_cast<PercussionVoice*>(activeVoice))
-                            if (percussion->isPlayingDirectionalSample(rootNote, opposite))
+                            if (percussion->isAuditionVoice() == audition
+                                && percussion->isPlayingDirectionalSample(route.slot, route.sourceRoot, opposite))
                                 percussion->fadeOutForOppositeSample(incomingTransientMs, tailFraction, samplesPerMs);
             }
-            if (direction == SampleDirection::down && midiNoteNumber != rootNote + 1)
-                if (auto* percussion = dynamic_cast<PercussionVoice*>(voice))
-                    percussion->setNextNoteAccent();
+            if (auto* percussion = dynamic_cast<PercussionVoice*>(voice))
+                percussion->setNextNoteContext(route.slot, route.noiseNote, input == NoteInput::midi, route.accent, audition);
             startVoice(voice, selected, midiChannel, midiNoteNumber, velocity);
             if (voice->isVoiceActive())
             {
-                if (selectedVariation.playCount < std::numeric_limits<std::uint64_t>::max())
-                    ++selectedVariation.playCount;
-                variation.pool->lastChoice = variation.index;
-                if (actualDirection == SampleDirection::down)
-                    downPlayback[static_cast<size_t>(rootNote)].generation.fetch_add(1, std::memory_order_relaxed);
+                SampleVariationSelection::remember(selectedVariation.playCount,
+                                                   variation.pool->lastChoice, variation.index);
+                if (route.primaryNote >= 0 && actualDirection == SampleDirection::down)
+                    downPlayback[static_cast<size_t>(route.primaryNote)].generation.fetch_add(1, std::memory_order_relaxed);
             }
-            rememberPlayedGroup(rootNote, direction, nowMs);
-        }
-        return;
-    }
-
-    // Fallback to JUCE default behavior if this note has no layered mapping.
-    for (auto* sound : sounds)
-    {
-        if (sound->appliesToNote(midiNoteNumber) && sound->appliesToChannel(midiChannel))
-        {
-            for (auto* voice : voices)
-                if (voice->getCurrentlyPlayingNote() == midiNoteNumber && voice->isPlayingChannel(midiChannel))
-                    stopVoice(voice, 1.0f, true);
-
-            if (auto* voice = findFreeVoice(sound, midiChannel, midiNoteNumber, isNoteStealingEnabled()))
-            {
-                startVoice(voice, sound, midiChannel, midiNoteNumber, velocity);
-                rememberPlayedGroup(midiNoteNumber, SampleDirection::none, nowMs);
-            }
+            rememberPlayedGroup(route.primaryNote, direction, nowMs);
         }
     }
 }

@@ -205,7 +205,7 @@ Git.
 
 ## CMake Rules
 
-`noise/*.wav` is embedded in a separate `ulichpercNoiseData` target with the
+`audio/noise/*.wav` is embedded in a separate `ulichpercNoiseData` target with the
 `NoiseBinaryData` namespace/header, keeping noise out of percussion discovery.
 The current inventory is Brazil Farm and Lviv Bicycle. CMake's `CONFIGURE_DEPENDS`
 glob updates the inventory on rebuild when files are added/removed; distributed
@@ -213,6 +213,12 @@ plugins do not scan the project directory at runtime. Both WAV files are bundled
 in every format. Playback compiles from `Source/Playback/BackgroundNoisePlayer.*`
 using existing JUCE modules on macOS and Windows. The folder must remain populated
 (CMake requires resources for the binary-data target).
+
+The main BinaryData target embeds `audio/samples/*.wav` and the matching
+`transients/*.json`. `audio/metronome/*.wav` is embedded in `ulichpercMetronomeData`
+with the `MetronomeBinaryData` namespace/header. The metronome target is linked
+into every plugin format on macOS and Windows. Its WAVs use the existing JUCE
+audio-format module and are decoded during processor construction.
 
 Noise pump/follow detection is header-only in `Source/Effects/NoiseSidechain.h`,
 listed with the other effect sources. It reuses JUCE and standard C++ on macOS
@@ -237,3 +243,20 @@ being installed on the destination platform.
   `target_compile_definitions`; separate platform-specific logic.
 - Verify dependency architecture support. Explain build-change impact on macOS
   arm64/x86_64/universal and Windows.
+
+The header and groove card PNG/SVG assets in `ui/grooves/` and the two
+`ui/Woodpecker-*-v3.png` metronome frames are embedded by the shared JUCE
+BinaryData target for all plugin formats.
+
+## Groove library installation
+
+The macOS install step in `build.sh` creates
+`~/Library/Application Support/shroomnoise/ulichpercs/Grooves/Factory`.
+The Windows VST3 artifact includes `install-windows.ps1` beside the bundle.
+Running it installs the bundle for the current user and creates
+`%APPDATA%/shroomnoise/ulichpercs/Grooves/Factory`. A manually copied plugin
+also creates the library directories when instantiated.
+
+To distribute supplied factory patterns, place standard beat-timed MIDI files
+in `grooves/Factory/*.mid` in the source tree before packaging. The installation
+steps copy them to Factory. User saves go in its parent Grooves directory.

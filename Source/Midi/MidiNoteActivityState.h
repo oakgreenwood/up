@@ -12,12 +12,8 @@ public:
 
     MidiNoteActivityState();
 
-    // Configure only during processor construction, before audio callbacks.
-    void enableSampleNote(int midiNote) noexcept;
-    bool isSampleNote(int midiNote) const noexcept
-    { return midiNote >= 0 && midiNote < midiNoteCount && sampleNotes[static_cast<size_t>(midiNote)]; }
     void reset() noexcept;
-    void handleMidiMessage(const juce::MidiMessage& message) noexcept;
+    void handleMidiMessage(const juce::MidiMessage& message, bool mappedNote = false) noexcept;
     float getVelocityForMidiNote(int midiNote) const noexcept;
     uint32_t getGenerationForMidiNote(int midiNote) const noexcept;
     int getLatestNoteOnMidiNote() const noexcept;
@@ -29,5 +25,4 @@ private:
     std::array<std::atomic<uint32_t>, midiNoteCount> generations;
     std::array<int, midiNoteCount> activeNoteCounts {};
     std::atomic<int> latestNoteOnMidiNote { -1 };
-    std::array<bool, midiNoteCount> sampleNotes {};
 };

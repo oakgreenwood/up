@@ -94,9 +94,14 @@ when behavior changes.
   queued custom-noise library imports, portable saved audio, pinned table publication,
   immutable waveform summaries, trimmed looping playback and declick fades,
   mixed after global effects.
-- `Source/UI/NoiseWaveformEditor.cpp`: waveform display and draggable noise
-  start/end handles with host parameter gestures. `Source/PluginEditor.cpp`
-  handles editor-wide noise file drops and the noise-panel drag overlay.
+- `Source/Playback/MetronomeClickPlayer.cpp`: embedded High and Base click
+  loading, weighted variation selection, and mixing for groove recording.
+- `Source/UI/NoisePanel.cpp`: noise control layout, parameter attachments and
+  source-menu refresh. `Source/UI/NoiseWaveformEditor.cpp` owns the waveform
+  display and noise trim gestures. `Source/PluginEditor.cpp` handles the native
+  upload picker, editor-wide file drops and drag overlay.
+- `Source/UI/NumericValueInput.cpp`: reusable editable slider value fields,
+  including display formatting, text validation and edit/drag gestures.
 - `Source/Effects/NoiseSidechain.h`: fixed-capacity hit capture, attack/release
   envelopes and bipolar noise pump/follow modulation.
 - `Source/Playback/NoiseTrigger.h`: immutable onset/peak records, original-time

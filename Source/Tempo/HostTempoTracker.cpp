@@ -18,6 +18,9 @@ HostTempoUpdate HostTempoTracker::update(juce::AudioPlayHead* playHead, double n
         if (const auto pos = playHead->getPosition())
         {
             hostPositionAvailable = true;
+            if (auto sig = pos->getTimeSignature(); sig && sig->numerator > 0 && sig->numerator <= 255
+                && sig->denominator > 0 && sig->denominator <= 64 && juce::isPowerOfTwo(sig->denominator))
+                lastMeter = (sig->numerator << 8) | sig->denominator;
             hostRecording = pos->getIsRecording();
             hostPlaying = pos->getIsPlaying();
             if (const auto ppq = pos->getPpqPosition(); ppq && std::isfinite(*ppq))
@@ -55,7 +58,7 @@ HostTempoUpdate HostTempoTracker::update(juce::AudioPlayHead* playHead, double n
     hostBpmMovingAtomic.store(isMoving, std::memory_order_relaxed);
 
     return { hostTransportRunning, hostBpmNow, isMoving, hostBpmAvailable, hostTransportStarted,
-             hostPositionAvailable, hostRecording, hostPlaying, hostPpqAvailable, ppqPosition };
+             hostPositionAvailable, hostRecording, hostPlaying, hostPpqAvailable, ppqPosition, lastMeter };
 }
 
 void HostTempoTracker::resetMotion() noexcept

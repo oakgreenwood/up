@@ -6,8 +6,6 @@
 class InputTrigger
 {
 public:
-    static constexpr int suppressedRetrigger = -1;
-
     void prepare(double sampleRate) noexcept
     {
         const double rate = std::isfinite(sampleRate) && sampleRate >= 1000.0 && sampleRate <= 768000.0
@@ -34,12 +32,8 @@ public:
         localEnvelope = 0.0f;
     }
 
-#if JUCE_DEBUG
-    float getPeak() const noexcept { return peak; }
-#endif
-
     // Feed the largest absolute channel amplitude for each input frame.
-    // Positive values are MIDI velocities. A suppressed retrigger returns -1.
+    // Positive values are MIDI velocities. Zero means no hit.
     int process(float level) noexcept
     {
         constexpr float peakThreshold = 0.012589254f; // -38 dBFS
@@ -95,7 +89,7 @@ public:
         // Keep the last accepted hit as the reference, and hold off so the
         // same repeat cannot immediately start another peak window.
         if (framesSinceHit >= retriggerWindowStart && peak <= lastHitPeak * retriggerPeakRatio)
-            return suppressedRetrigger;
+            return 0;
 
         framesSinceHit = 0;
         lastHitPeak = peak;

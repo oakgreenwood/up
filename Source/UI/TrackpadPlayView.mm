@@ -5,9 +5,6 @@
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
-#if JUCE_DEBUG
-#include <os/log.h>
-#endif
 #include <juce_core/native/juce_ObjCHelpers_mac.h>
 
 namespace
@@ -17,14 +14,6 @@ constexpr int softVelocity = 30;
 constexpr float fullVelocityPressure = 0.40f;
 constexpr int pressureWindowMs = 65;
 constexpr double tapContactLifetimeSeconds = 0.1;
-
-#if JUCE_DEBUG
-os_log_t trackpadLog()
-{
-    static const auto log = os_log_create("audio.ulichperc", "trackpad");
-    return log;
-}
-#endif
 
 juce::Point<float> positionOf(NSTouch* touch)
 {
@@ -84,7 +73,7 @@ struct TrackpadPlayView::ViewClass : juce::ObjCClass<NSView>
             return;
         const auto receivedMs = juce::Time::getMillisecondCounterHiRes();
         if (component->isTimerRunning())
-            component->finishHit("nextMouseDown");
+            component->finishHit();
 
         const auto mask = event.associatedEventsMask;
         const bool hasPressure = (mask & NSEventMaskPressure) != 0;
@@ -109,30 +98,19 @@ struct TrackpadPlayView::ViewClass : juce::ObjCClass<NSView>
             component->startTimer(pressureWindowMs);
         }
 
-#if JUCE_DEBUG
-        os_log(trackpadLog(),
-               "mouseDown t=%.6f window=%ld subtype=%ld mask=0x%llx raw=%.4f pressureCapable=%d contact=%d",
-               event.timestamp, static_cast<long>(event.windowNumber), static_cast<long>(event.subtype),
-               static_cast<unsigned long long>(mask), event.pressure, hasPressure, position.has_value());
-#endif
 
         if (!hasPressure)
             component->hit(defaultVelocity, position, receivedMs);
     }
 
-    static void mouseUp(id self, SEL, [[maybe_unused]] NSEvent* event)
+    static void mouseUp(id self, SEL, NSEvent*)
     {
         auto* component = owner(self);
         if (component == nullptr)
             return;
         const bool pending = component->isTimerRunning();
-#if JUCE_DEBUG
-        if (component->isShowing())
-            os_log(trackpadLog(), "mouseUp t=%.6f window=%ld raw=%.4f pending=%d",
-                   event.timestamp, static_cast<long>(event.windowNumber), event.pressure, pending);
-#endif
         if (pending)
-            component->finishHit("mouseUp");
+            component->finishHit();
     }
 
     static void pressureChanged(id self, SEL, NSEvent* event)
@@ -151,13 +129,6 @@ struct TrackpadPlayView::ViewClass : juce::ObjCClass<NSView>
                 component->pendingContact = component->contact;
             component->peakPressure = juce::jmax(component->peakPressure, pressure);
         }
-#if JUCE_DEBUG
-        if (component->isShowing())
-            os_log(trackpadLog(),
-                   "pressure t=%.6f window=%ld stage=%ld behavior=%ld transition=%.4f raw=%.4f pending=%d accepted=%d",
-                   event.timestamp, static_cast<long>(event.windowNumber), static_cast<long>(stage),
-                   static_cast<long>(event.pressureBehavior), event.stageTransition, pressure, pending, accepted);
-#endif
     }
 
     static Touch activeContact(NSView* view, NSEvent* event)
@@ -210,10 +181,6 @@ TrackpadPlayView::TrackpadPlayView(std::function<void(int, Touch, double)> onHit
     };
     [view.get() setPressureConfiguration:pressure.get()];
     setView(view.get());
-#if JUCE_DEBUG
-    os_log(trackpadLog(), "view ready behavior=%ld pressureWindowMs=%d",
-           static_cast<long>(NSPressureBehaviorPrimaryGeneric), pressureWindowMs);
-#endif
 }
 
 TrackpadPlayView::~TrackpadPlayView()
@@ -222,6 +189,21 @@ TrackpadPlayView::~TrackpadPlayView()
     if (auto* view = static_cast<NSView*>(getView()))
         object_setInstanceVariable(view, ViewClass::ownerIvar, nullptr);
     setView(nullptr);
+}
+
+void TrackpadPlayView::updateNativeBounds()
+{
+    // JUCE's native view watcher tracks logical bounds. A transform on an
+    // ancestor can change the native frame without changing those bounds.
+    auto* peer = getPeer();
+    auto* view = static_cast<NSView*>(getView());
+    if (peer == nullptr || view == nil)
+        return;
+
+    const auto area = peer->getAreaCoveredBy(*this);
+    const auto frame = NSMakeRect(area.getX(), area.getY(), area.getWidth(), area.getHeight());
+    if (!NSEqualRects([view frame], frame))
+        [view setFrame:frame];
 }
 
 void TrackpadPlayView::timerCallback()
@@ -233,7 +215,7 @@ void TrackpadPlayView::timerCallback()
         startTimer(static_cast<int>(std::ceil(pressureWindowMs - elapsedMs)));
         return;
     }
-    finishHit("timer");
+    finishHit();
 }
 
 void TrackpadPlayView::visibilityChanged()
@@ -252,7 +234,7 @@ void TrackpadPlayView::clearContacts()
     endedContact.reset();
 }
 
-void TrackpadPlayView::finishHit([[maybe_unused]] const char* reason)
+void TrackpadPlayView::finishHit()
 {
     stopTimer();
     const auto position = std::exchange(pendingContact, std::nullopt);
@@ -261,18 +243,6 @@ void TrackpadPlayView::finishHit([[maybe_unused]] const char* reason)
         const float pressureAmount = juce::jlimit(0.0f, fullVelocityPressure, peakPressure)
             / fullVelocityPressure;
         const int velocity = softVelocity + juce::roundToInt(pressureAmount * (127 - softVelocity));
-#if JUCE_DEBUG
-        os_log(trackpadLog(), "velocity reason=%{public}s elapsedMs=%.2f peak=%.4f velocity=%d",
-               reason, juce::Time::getMillisecondCounterHiRes() - mouseDownReceivedMs, peakPressure, velocity);
-#endif
         hit(velocity, position, mouseDownReceivedMs);
     }
 }
-
-#if JUCE_DEBUG
-void TrackpadPlayView::logMidiHit(int note, int velocity, bool trackMidi, bool accepted)
-{
-    os_log(trackpadLog(), "midi note=%d velocity=%d trackMidi=%d accepted=%d",
-           note, velocity, trackMidi, accepted);
-}
-#endif

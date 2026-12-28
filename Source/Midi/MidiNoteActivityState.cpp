@@ -14,12 +14,6 @@ MidiNoteActivityState::MidiNoteActivityState()
     reset();
 }
 
-void MidiNoteActivityState::enableSampleNote(int midiNote) noexcept
-{
-    if (midiNote >= 0 && midiNote < midiNoteCount)
-        sampleNotes[(size_t) midiNote] = true;
-}
-
 void MidiNoteActivityState::reset() noexcept
 {
     for (auto& activeNoteCount : activeNoteCounts)
@@ -32,7 +26,7 @@ void MidiNoteActivityState::reset() noexcept
         generation.fetch_add(1, std::memory_order_relaxed);
 }
 
-void MidiNoteActivityState::handleMidiMessage(const juce::MidiMessage& message) noexcept
+void MidiNoteActivityState::handleMidiMessage(const juce::MidiMessage& message, bool mappedNote) noexcept
 {
     if (message.isAllNotesOff() || message.isAllSoundOff())
     {
@@ -51,7 +45,7 @@ void MidiNoteActivityState::handleMidiMessage(const juce::MidiMessage& message) 
             ++activeNoteCount;
         velocities[(size_t) midiNote].store(message.getFloatVelocity(), std::memory_order_relaxed);
         generations[(size_t) midiNote].fetch_add(1, std::memory_order_relaxed);
-        if (sampleNotes[(size_t) midiNote])
+        if (mappedNote)
             latestNoteOnMidiNote.store(midiNote, std::memory_order_relaxed);
         return;
     }

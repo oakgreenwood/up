@@ -94,6 +94,8 @@ set(SourceFiles
         Source/UI/AbletonMidiBridgeClient.h
         Source/UI/AbletonMidiBridgeClient.cpp
         Source/UI/SampleGroupSelector.h
+        Source/Midi/GrooveSession.cpp
+        Source/UI/GroovePanel.cpp
         Source/UI/SampleGroupSelector.cpp
         Source/Parameters/PluginParameters.h
         Source/Parameters/PluginParameters.cpp
@@ -120,12 +122,19 @@ set(SourceFiles
         Source/Effects/NoiseSidechain.h
         Source/UI/SampleEqualiserEditor.h
         Source/UI/SampleEqualiserEditor.cpp
+        Source/UI/NoisePanel.h
+        Source/UI/NoisePanel.cpp
+        Source/UI/NumericValueInput.h
+        Source/UI/NumericValueInput.cpp
+        Source/UI/SliderKeyboard.h
+        Source/UI/SliderKeyboard.cpp
         Source/UI/NoiseWaveformEditor.h
         Source/UI/NoiseWaveformEditor.cpp
         Source/UI/SampleWaveformEditor.h
         Source/UI/SampleWaveformEditor.cpp
         Source/SampleLibrary/SampleNameParser.h
         Source/SampleLibrary/SampleNameParser.cpp
+        Source/SampleLibrary/SampleVariationSelection.h
         Source/SampleLibrary/PercussionSampleLibrary.h
         Source/SampleLibrary/PercussionSampleLibrary.cpp
         Source/Tempo/HostTempoTracker.h
@@ -137,6 +146,8 @@ set(SourceFiles
         Source/Playback/NoteStartDeclicker.cpp
         Source/Playback/BackgroundNoisePlayer.h
         Source/Playback/BackgroundNoisePlayer.cpp
+        Source/Playback/MetronomeClickPlayer.h
+        Source/Playback/MetronomeClickPlayer.cpp
         Source/Playback/PunchEnvelope.h
         Source/Playback/PunchEnvelope.cpp
         Source/Playback/RealtimeWarpPlayer.h
@@ -222,9 +233,10 @@ target_compile_definitions(${PROJECT_NAME}
         $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN=1>
 )
 
-file(GLOB SAMPLE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/samples/*.wav")
+file(GLOB SAMPLE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/audio/samples/*.wav")
 file(GLOB TRANSIENT_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/transients/*.json")
-file(GLOB NOISE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/noise/*.wav")
+file(GLOB NOISE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/audio/noise/*.wav")
+file(GLOB METRONOME_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/audio/metronome/*.wav")
 file(GLOB AUDIO_TRIGGER_IMAGES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ui/info/AUDIO TRIGGER/*.png")
 
 # Keep the noise inventory separate from percussion samples and UI resources.
@@ -234,9 +246,32 @@ juce_add_binary_data(${PROJECT_NAME}NoiseData
     SOURCES ${NOISE_FILES}
 )
 
+juce_add_binary_data(${PROJECT_NAME}MetronomeData
+    NAMESPACE MetronomeBinaryData
+    HEADER_NAME MetronomeBinaryData.h
+    SOURCES ${METRONOME_FILES}
+)
+
 # Pass them to BinaryData
 juce_add_binary_data(${PROJECT_NAME}Data
     SOURCES
+        ui/grooves/chevron.svg
+        ui/grooves/dragMidi.svg
+        ui/grooves/filter.svg
+        ui/grooves/groovePlay.svg
+        ui/grooves/grooveSave.svg
+        ui/grooves/search.svg
+        ui/grooves/barsArrow.svg
+        ui/grooves/barsDisabled.svg
+        ui/grooves/grooveCursor.svg
+        ui/grooves/headerDice.png
+        ui/grooves/headerSettings.svg
+        ui/Woodpecker-Back-v3.png
+        ui/Woodpecker-Hit-v3.png
+        ui/grooves/presetNext.svg
+        ui/grooves/presetPrev.svg
+        ui/grooves/recordRing.svg
+        ui/grooves/setupChevron.svg
         ui/bg.png
         ui/pomyatos.png
         ui/rzhav.png
@@ -274,6 +309,7 @@ target_link_libraries(${PROJECT_NAME}
         juce::juce_recommended_warning_flags
         ${PROJECT_NAME}Data
         ${PROJECT_NAME}NoiseData
+        ${PROJECT_NAME}MetronomeData
 )
 
 # A separate process owns system MIDI devices. No MIDI Services SDK or helper

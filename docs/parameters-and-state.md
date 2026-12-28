@@ -5,6 +5,11 @@ or audio-thread publication. See [UI](ui.md) for selector appearance/activity an
 [playback, warp, and transients](playback-warp-and-transients.md) for pitch/punch
 behavior or warp caches.
 
+Editor zoom is a per-user preference stored in `shroomnoise/ulichpercs/editor-zoom.txt`
+under the platform's user application data folder. The editor loads it on open
+and writes it when the user selects a zoom preset. Missing or invalid values
+default to 100%. The preference lives outside the project and APVTS state.
+
 ## Host Parameters
 
 APVTS parameters are serialized with `parameters.copyState()` and restored with
@@ -304,6 +309,14 @@ that sample and synchronizes the host-facing parameters and editor controls.
 There is no MIDI selection debounce, and playback does not change the editing
 selection. The remembered note is runtime-only and is not serialized.
 
+RP replacements are saved in the `SampleAssignments` state child. Each entry
+identifies the destination and source by sample number. Restore expands each
+assignment to all the source's pitches and directions, including assignments
+saved by the earlier pitch-specific picker. States without assignments use the
+factory map. Sample effects and warp caches follow the assigned source pitch.
+Noise Trigger follows the destination pitch with the same pitch index. Extra
+incoming pitches use the destination's first pitch's trigger.
+
 `SampleSpecificParameterState` stores per-sample values in a `sampleSpecific`
 ValueTree child, keyed by `(noteIndex, pitchIndex)` with legacy index fallback.
 Its `ValueTree`, `CriticalSection`, string IDs, and linear scans belong only to
@@ -525,8 +538,34 @@ inspection scope and existing render-path blockers.
 
 ## Directional Note Aliases
 
-Up/down MIDI notes share the existing `(noteIndex, pitchIndex)` editing identity
-and first-note realtime cache. No host parameter, state property or extra selector
-entry is added. Down voices keep the canonical sound root for every cache read.
-Later MIDI assignments shift when a directional pair adds a slot; saved sample
-effects keep their identity, but existing MIDI clips need manual remapping.
+Up/down MIDI notes share the assigned source's `(noteIndex, pitchIndex)` editing
+identity and realtime cache. Both voices use the source root for cache reads.
+Adding or removing a directional slot shifts later assignments. Saved sample
+effects follow their source, and existing MIDI clips retain their physical pitches.
+
+## Groove library and project recall
+
+The processor owns one working groove. A clean selection serializes its library
+ID and display name in a Groove child of the APVTS snapshot. Renaming a user
+groove keeps its file ID. A draft also embeds its MIDI data, including the tempo,
+meter, pad tracks and displayed name. Restoring the project uses the draft
+even if the library file moved. Older projects open with no selection.
+A clean reference to a missing file retains its name and has no playable notes.
+The save callback drains published MIDI input even with the editor closed.
+
+Editing the groove BPM or restoring project sync marks the working groove dirty.
+Drafts and library saves store fixed-tempo mode in a MIDI text event. A groove
+without that event follows project BPM when selected. Library saves and MIDI drag
+write the effective BPM into the standard MIDI tempo event. Tempo is limited to
+20–999 BPM when reading library or draft MIDI files.
+
+New drafts use the highest existing “New pattern N” suffix plus one.
+The writer rechecks the name under a library lock at first save. Saving a
+factory groove produces a user copy. Saving edits based on an older user
+revision also creates a copy if another instance has since saved the original.
+Fixed-length grooves store their bar count in a MIDI text event. Earlier MIDI
+files retain their inferred whole-bar length for audition. Setup offers the next
+supported bar count, capped at eight. Changing the loop window preserves notes
+outside it in the working pattern, library and project state. MIDI drag exports
+only the selected window. Count-in, recording state, cursor and per-pass undo
+are temporary. Project recall returns to the normal groove card.

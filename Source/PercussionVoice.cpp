@@ -7,6 +7,7 @@
 #include <limits>
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<unsigned>::is_always_lock_free);
 
 namespace
 {
@@ -51,14 +52,39 @@ void PercussionVoice::startNote(int midiNoteNumber,
         ? playheadSequenceCounter->fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const bool accented = nextNoteAccent;
     nextNoteAccent = false;
+    playingSlot = std::exchange(nextSlot, -1);
+    playingNoiseNote = std::exchange(nextNoiseNote, -1);
+    playingAudition = std::exchange(nextAudition, false);
+    const bool fromMidi = std::exchange(nextFromMidi, false);
     beginPlayback(velocity, accented);
+    if (currentSound != nullptr && !sourceFinished)
+    {
+        // Keep source, destination and MIDI origin together for the editor poll.
+        triggerActivity.store(static_cast<unsigned>(playingSlot + 1)
+            | (static_cast<unsigned>(currentSound->getMidiRootNote() + 1) << 8)
+            | (fromMidi ? 0x10000u : 0u), std::memory_order_relaxed);
+    }
     publishPlayhead();
+}
+
+bool PercussionVoice::isSamplePitchTriggered(int slot, int sourceRoot) const noexcept
+{
+    const auto identity = static_cast<unsigned>(slot + 1) | (static_cast<unsigned>(sourceRoot + 1) << 8);
+    return (triggerActivity.load(std::memory_order_relaxed) & 0xffffu) == identity;
+}
+
+bool PercussionVoice::isSourceTriggeredFromMidi(int firstSourceRoot, int lastSourceRoot) const noexcept
+{
+    const auto activity = triggerActivity.load(std::memory_order_relaxed);
+    const auto sourceRoot = static_cast<int>((activity >> 8) & 0xffu) - 1;
+    return (activity & 0x10000u) != 0 && sourceRoot >= firstSourceRoot && sourceRoot <= lastSourceRoot;
 }
 
 void PercussionVoice::stopNote(float /*velocity*/, bool allowTailOff)
 {
     if (allowTailOff)
     {
+        clearTriggerActivity();
         // Loops and warp-enabled samples are key-held; ordinary hits play as one-shots.
         if (metadata == nullptr || (!metadata->warp && !metadata->loop))
             return;
@@ -74,10 +100,11 @@ void PercussionVoice::stopNote(float /*velocity*/, bool allowTailOff)
 void PercussionVoice::pitchWheelMoved(int) {}
 void PercussionVoice::controllerMoved(int, int) {}
 
-bool PercussionVoice::isPlayingDirectionalSample(int midiNote, SampleDirection direction) const noexcept
+bool PercussionVoice::isPlayingDirectionalSample(int slot, int sourceRoot, SampleDirection direction) const noexcept
 {
-    return direction != SampleDirection::none && currentSound != nullptr
-        && currentSound->getMidiRootNote() == midiNote && currentSound->getDirection() == direction;
+    return slot >= 0 && direction != SampleDirection::none && currentSound != nullptr
+        && playingSlot == slot && currentSound->getMidiRootNote() == sourceRoot
+        && currentSound->getDirection() == direction;
 }
 
 void PercussionVoice::fadeOutForOppositeSample(double incomingTransientMs, double tailFraction, double samplesPerMs) noexcept
@@ -222,8 +249,8 @@ void PercussionVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             const auto rawNoiseHit = noiseHits[static_cast<size_t>(i)];
             auto noiseHit = formantDelayActive ? noiseTriggerDelay.process(rawNoiseHit) : rawNoiseHit;
             noiseHit.strength *= chokeGain;
-            if (noiseSidechain != nullptr && noiseHit.strength > 0.0f)
-                noiseSidechain->addHit(spectrumNote, startSample + rendered + i, noiseHit);
+            if (noiseSidechain != nullptr && playingNoiseNote >= 0 && noiseHit.strength > 0.0f)
+                noiseSidechain->addHit(playingNoiseNote, startSample + rendered + i, noiseHit);
             if (sampleSpectrum != nullptr)
                 sampleSpectrum->add(spectrumNote, startSample + rendered + i,
                                     left[i], stereoOutput ? right[i] : left[i]);
@@ -247,6 +274,7 @@ void PercussionVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
 
 void PercussionVoice::finishSourcePlayback() noexcept
 {
+    clearTriggerActivity();
     playheadSnapshot.store(0, std::memory_order_relaxed);
     sourceFinished = true;
     equaliserTailReserved = equaliser.hasTail();
@@ -643,6 +671,7 @@ void PercussionVoice::beginPlayback(float velocity, bool accented)
 
 void PercussionVoice::clearActivePlayback()
 {
+    clearTriggerActivity();
     chokeDelayRemaining = chokeFadeRemaining = 0;
     directionalAttackRemaining = 0;
     playheadSnapshot.store(0, std::memory_order_relaxed);

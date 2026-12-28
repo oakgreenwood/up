@@ -14,10 +14,26 @@
 class PercussionSynthesiser : public juce::Synthesiser
 {
 public:
+    enum class NoteInput { midi, local, padAudition, replacementPreview };
+    struct MidiRoute
+    {
+        int slot = -1;
+        int sourceRoot = -1;
+        int primaryNote = -1;
+        int noiseNote = -1;
+        SampleDirection direction = SampleDirection::none;
+        bool accent = false;
+    };
+    using MidiMap = std::array<MidiRoute, 128>;
+    void publishMidiMap(const MidiMap&) noexcept; // Serialized off-audio writer.
+    bool adoptMidiMap() noexcept; // Audio thread, once per block.
+    MidiRoute getMidiRoute(int note) const noexcept;
+
     // Audio-thread range rendering lets the processor bound its sidechain
     // storage without copying MIDI or replaying future events at chunk edges.
     void renderAudioRange(juce::AudioBuffer<float>& output, int start, int count);
-    void dispatchMidi(const juce::MidiMessage& message);
+    void stopGrooveVoices();
+    void dispatchMidi(const juce::MidiMessage& message, NoteInput input);
     // Voice storage is fixed while rendering. Call from audio or stopped preparation.
     bool hasActiveVoices() const noexcept;
 
@@ -42,26 +58,16 @@ public:
                               SampleDirection direction = SampleDirection::none);
 
     void finalizeLayerMappings();
-    void registerDirectionalNotePair(int root, int accentNote = -1) noexcept
-    {
-        if (root >= 0 && root < 127)
-        {
-            directionalNoteRoots[static_cast<size_t>(root + 1)] = root;
-            if (accentNote >= 0 && accentNote < 128)
-                directionalNoteRoots[static_cast<size_t>(accentNote)] = root;
-        }
-    }
-    int getGroupRootNote(int note) const noexcept
-    {
-        return note >= 0 && note < 128 && directionalNoteRoots[static_cast<size_t>(note)] >= 0
-            ? directionalNoteRoots[static_cast<size_t>(note)] : note;
-    }
 
     void noteOn(int midiChannel,
                 int midiNoteNumber,
                 float velocity) override;
+    void noteOff(int midiChannel, int midiNoteNumber, float velocity, bool allowTailOff) override;
 
 private:
+    void startPercussionNote(int midiChannel, int midiNoteNumber, float velocity, NoteInput input);
+    void releasePercussionNote(int midiChannel, int midiNoteNumber, float velocity,
+                               bool allowTailOff, bool audition);
     juce::SynthesiserVoice* findVoiceToSteal(juce::SynthesiserSound* soundToPlay,
                                             int midiChannel, int midiNoteNumber) const override;
 
@@ -130,5 +136,11 @@ private:
     uint64_t sequenceTimeoutFrames = 176400; // Four seconds at 44.1 kHz, updated on reset.
     double lastPlayedTimeMs = 0.0;
     juce::Random rng;
-    std::array<int, 128> directionalNoteRoots = [] { std::array<int, 128> notes {}; notes.fill(-1); return notes; }();
+    // Each side owns one slot. Exchange transfers ownership of the third slot.
+    std::array<MidiMap, 3> midiMaps {};
+    static constexpr unsigned pendingMapFlag = 4;
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+    std::atomic<unsigned> pendingMidiMap { 1 };
+    unsigned audioMidiMap = 0;
+    unsigned writerMidiMap = 2;
 };

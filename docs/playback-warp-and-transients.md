@@ -10,7 +10,8 @@ parameter storage or realtime-cache publication.
 Order: clear output; update BPM/transport via `HostTempoTracker`; publish the
 transport state to `WarpCachePrewarmer`; render the sampler (including each
 voice's PSOLA Formant followed by its LPC EQ/saturation, Mono, Panorama and sample EQ);
-process global Rzhavchina, then OTT, then mix independent background noise.
+process global Rzhavchina, then OTT, then mix independent background noise and
+the groove recording metronome.
 The prewarmer's persistent worker performs all cache rendering and reclamation.
 
 `HostTempoTracker` reports observed stopped-to-playing/recording transitions.
@@ -38,11 +39,29 @@ Only generated notes are returned to VST3/AU output after input dispatch complet
 Bypass discards gestures and flushes pending generated note-offs on its next
 nonempty callback. See the [shake audit](realtime-audio-audit-shake-midi.md).
 
-Sample-grid auditions use a separate instance of the same bounded scheduler
-with 30 ms gates on MIDI channel 16. The processor merges its events at the same
-render boundaries and sends them directly to the sampler. They stay local even
-with TRACK MIDI enabled and are excluded from MIDI output and take capture.
-Bypass discards queued auditions and releases pending gates.
+Sample-grid auditions use a separate instance of the same bounded scheduler on
+MIDI channel 16. Keyboard auditions and mouse taps released before audio receives
+the press use a 30 ms gate. A mouse hold stays active until the message thread
+clears its token. Audio schedules its note-off at the next nonempty block, so
+releases can still get through when the hit queue is full. One mouse hold can be
+active at a time. Closing the audition view cancels its queued hits and releases
+the hold. Bypass also discards queued auditions and releases pending gates.
+The processor merges these events at the existing render boundaries and sends
+them directly to the sampler. They stay local with TRACK MIDI enabled and are
+excluded from MIDI output and take capture.
+
+Replacement-picker previews reuse the pad audition scheduler and start the
+first bundled pitch directly at velocity 100. A directional preview uses U.
+Physical MIDI routes for normal playback are assembled off audio and exchanged through
+three fixed maps. A block acquires the most recently pending map by swapping
+ownership with the producer. Each route gives the stable numbered destination,
+the source pitch root, the noise trigger note and the requested direction.
+Opposite-direction fades match both destination and source pitch. A remap only
+affects new note-ons.
+Note-offs match the original key and channel held by the voice, including across
+map changes, and the audition gate has its own note identity. The grid and
+picker read packed per-voice trigger snapshots on the message thread. Releasing
+the key clears the trigger snapshot independently of the waveform playhead.
 
 AUDIO TRIGGER reads the optional mono/stereo input before clearing the output
 bus, which can share the same storage. It feeds the louder absolute channel
@@ -521,8 +540,8 @@ Missing/invalid metadata falls back to one transient at `0.0`, `warp=false`,
 - Switching to a prepared warp cache or original playback leaves the inactive
   realtime Rubber Band engine untouched. `RealtimeWarpPlayer::start()` resets
   it before reuse; cached note starts must not clear/reconfigure that engine.
-- Note-off is honoured only when metadata has `warp=true`. Non-warp samples are
-  one-shots that ignore note-off, even with transient JSON for punch/sustain.
+- Note-off starts the release envelope when metadata has `warp=true` or
+  `loop=true`. Sources with both flags off play as one-shots.
 
 ## Sample Gain
 
@@ -996,13 +1015,48 @@ voice leases release. See [the recent warp-cache realtime audit](realtime-audio-
 ## Fixed Direction MIDI Notes
 
 Directional groups reserve adjacent up/down MIDI notes and an accent alias below
-the regular note map. The loader registers a fixed 128-entry alias-to-root table
-before rendering. Synth dispatch resolves
-the incoming note to the canonical group for layer selection/choke identity,
-then chooses up for the root and down for either alias. Voices retain the actual
-input note for note-off and the sound root for shared effects, spectrum, noise
-and playhead state. Ordinary groups remain single-note mappings. SHAKE selects
+the regular note map. Synth dispatch resolves the incoming note to a source for
+layer selection and a destination slot for opposite-direction fades. Playback
+uses up for the first note and down for the second note or accent alias. Voices
+retain the physical note for note-off, the source root for effects, spectrum and
+playhead state, and the destination slot for noise triggering. Ordinary groups
+use one note. SHAKE selects
 the note pitch on the message thread. Generated output and captured MIDI contain
 that pitch, including the separate accent pitch for an accented up stroke. Both
 down pitches share the same variation pools and opposite-direction choke behavior.
 See [direction note audit](realtime-audio-audit-direction-notes.md).
+
+## Groove recording and audition
+
+START establishes beat zero one bar after the recording request reaches the
+audio callback. Count-in, playback, capture timestamps and the UI beat
+publication share a quarter-note clock driven by project BPM or the groove's
+fixed BPM when set. In project sync, the clock uses the host tempo each block.
+They continue independently of DAW transport starts, stops and seeks while
+the host processes audio. A fresh pattern uses project meter and two bars.
+
+The recording metronome starts with an accented click at the start of the
+count-in and every bar after that. Other denominator beats play regular clicks.
+Clicks use the same beat-to-frame conversion as groove notes and are mixed at
+25% gain after the sampler effects and noise. They follow the current Formant
+latency and produce no MIDI events. The processor publishes a click generation
+after a click begins mixing into the output, so the editor animation follows
+the same latency.
+
+Mapped incoming MIDI, local Live Play and pad auditions are captured only after
+the count-in. Replacement-picker and groove audition events bypass capture.
+Physical pitches punch independently on their first hit in a pass. Notes
+crossing the punch point are shortened, and recorded gates end at the loop
+boundary. REVERT groups U, D and accent pitches by instrument slot and restores
+the part that existed before that instrument’s latest recorded pass. Earlier
+passes stay in the take’s undo history until reverted or recording ends.
+
+The processor timer drains the bounded capture ring, updates the working
+pattern and publishes sorted playback events, including while the editor is
+closed. Three exclusive slots transfer prepared timelines. The audio callback
+merges events with sampler input, suppresses superseded hits until their edits
+are published and adopts refreshes at a loop boundary or between held notes.
+The working groove uses the same tempo for audition and recording. Library row
+previews play at the file's stored tempo. These events use audition channel 15
+and stay out of host MIDI output.
+See the [groove realtime audit](realtime-audio-audit-grooves.md).

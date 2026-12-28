@@ -15,6 +15,7 @@ struct HostTempoUpdate
     bool playing = false;
     bool hostPpqAvailable = false;
     double ppqPosition = 0.0;
+    int meter = (4 << 8) | 4;
 };
 
 class HostTempoTracker
@@ -38,4 +39,5 @@ private:
     double lastHostBpmChangeSec = 0.0;
     bool hasHostBpmForMotion = false;
     bool wasTransportRunning = false;
+    int lastMeter = (4 << 8) | 4;
 };

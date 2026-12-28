@@ -9,25 +9,22 @@
 #include "PluginProcessor.h"
 #include "UI/SampleEqualiserEditor.h"
 #include "UI/SampleGroupSelector.h"
+#include "UI/GroovePanel.h"
 #include "UI/SampleWaveformEditor.h"
-#include "UI/NoiseWaveformEditor.h"
+#include "UI/NumericValueInput.h"
+#include "UI/SliderKeyboard.h"
 #include "UI/OnboardingModal.h"
 #include "UI/ShakeGesture.h"
 #include "UI/AbletonMidiBridgeClient.h"
 #include "Midi/VirtualMidiClient.h"
 
 class CustomLookAndFeel;
+class NoisePanel;
 #if JUCE_MAC
 class TrackpadPlayView;
 #endif
 
-enum class ValueDragAxis { undecided, vertical, horizontal };
 
-class KeyboardStepSlider final : public juce::Slider
-{
-public:
-    bool keyPressed(const juce::KeyPress& key) override;
-};
 
 class ImageKnobSlider final : public juce::Slider
 {
@@ -55,69 +52,16 @@ private:
     juce::Point<float> dragStartPosition;
 };
 
-// A separate label keeps text editing independent of automated slider updates.
-class NumericValueInput final : public juce::Label,
-                                private juce::Slider::Listener
-{
-public:
-    enum class Validation
-    {
-        signedDecimal,
-        percentage,
-        panorama
-    };
-
-    NumericValueInput(juce::Slider& controlledSlider,
-                      const juce::String& name,
-                      Validation validation = Validation::signedDecimal,
-                      const juce::String& displaySuffix = {});
-    ~NumericValueInput() override;
-
-    void discardEdit();
-    void refreshDisplay();
-    bool editing() const noexcept { return isBeingEdited(); }
-    bool dragging() const noexcept { return dragGesture.has_value(); }
-    void setManualGestureParameter(juce::RangedAudioParameter* parameter) noexcept
-    {
-        manualGestureParameter = parameter;
-    }
-    bool keyPressed(const juce::KeyPress& key) override;
-    void mouseDown(const juce::MouseEvent& event) override;
-    void mouseDrag(const juce::MouseEvent& event) override;
-    void mouseUp(const juce::MouseEvent& event) override;
-    void visibilityChanged() override;
-
-private:
-    juce::TextEditor* createEditorComponent() override;
-    void textEditorReturnKeyPressed(juce::TextEditor& editor) override;
-    void textEditorEscapeKeyPressed(juce::TextEditor& editor) override;
-    void textEditorFocusLost(juce::TextEditor& editor) override;
-    void sliderValueChanged(juce::Slider*) override;
-    void commitEdit(const juce::String& text);
-    void refreshValue();
-    void endDrag();
-
-    juce::Slider& slider;
-    const Validation validation;
-    const juce::String displaySuffix;
-    juce::RangedAudioParameter* manualGestureParameter = nullptr;
-    std::optional<juce::Slider::ScopedDragNotification> dragGesture;
-    double dragStartValue = 0.0;
-    ValueDragAxis dragAxis = ValueDragAxis::undecided;
-    bool canDrag = false;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NumericValueInput)
-};
-
 //==============================================================================
-class AudioPluginAudioProcessorEditor final : public juce::AudioProcessorEditor,
-                                              public juce::FileDragAndDropTarget,
-                                              private juce::MultiTimer,
-                                              private juce::AudioProcessorParameter::Listener
+class PluginEditorContent final : public juce::Component,
+                                  public juce::FileDragAndDropTarget,
+                                  private juce::MultiTimer,
+                                  private juce::AudioProcessorParameter::Listener
 {
 public:
-    explicit AudioPluginAudioProcessorEditor (AudioPluginAudioProcessor&);
-    ~AudioPluginAudioProcessorEditor() override;
+    explicit PluginEditorContent (AudioPluginAudioProcessor&);
+    ~PluginEditorContent() override;
+    void updateNativeViewBounds();
 
     //==============================================================================
     void paint (juce::Graphics&) override;
@@ -136,17 +80,6 @@ public:
     ImageKnobSlider sustainSlider;
     ImageKnobSlider transientFadeSlider;
     ImageKnobSlider ottSlider;
-    juce::ComboBox noiseSourceSelector;
-    juce::StringArray displayedNoiseNames;
-    uint32_t displayedNoiseRevision = 0;
-    KeyboardStepSlider noiseGainSlider;
-    juce::Label noiseLabel;
-    juce::Label noiseSourceLabel, noiseTriggerLabel, noiseFollowLabel;
-    juce::ComboBox noiseTriggerSelector;
-    KeyboardStepSlider noiseModulationSlider;
-    juce::Label noiseModulationLabel;
-    KeyboardStepSlider noiseReleaseSlider;
-    juce::Label noiseReleaseLabel;
     ImageKnobSlider sampleGainSlider;
     ImageKnobSlider samplePunchSlider;
     ImageKnobSlider samplePitchSlider;
@@ -221,11 +154,6 @@ public:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sustainAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transientFadeAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> ottAttachment;
-    std::unique_ptr<juce::ParameterAttachment> noiseSourceAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noiseGainAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> noiseTriggerAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noiseModulationAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noiseReleaseAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sampleGainAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> samplePunchAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> samplePitchAttachment;
@@ -372,7 +300,7 @@ private:
     } midiDragButton;
     struct ShakeMouseListener final : juce::MouseListener
     {
-        explicit ShakeMouseListener(AudioPluginAudioProcessorEditor& editor) : owner(editor) {}
+        explicit ShakeMouseListener(PluginEditorContent& editor) : owner(editor) {}
         void mouseMove(const juce::MouseEvent& event) override { owner.handleShakeMouseMove(event); }
         void mouseDown(const juce::MouseEvent& event) override
         {
@@ -410,7 +338,7 @@ private:
                     && !owner.livePlaySurface->getBounds().toFloat().contains(position)))
                 owner.shakeGesture.rebase();
         }
-        AudioPluginAudioProcessorEditor& owner;
+        PluginEditorContent& owner;
     } shakeMouseListener { *this };
     ShakeGesture shakeGesture;
     uint32_t observedShakeResetGeneration = 0;
@@ -426,7 +354,31 @@ private:
     std::array<ShakeMidiInputCheck, 128> shakeMidiInputChecks {};
     bool shakeMidiInputMonitoring = false;
     bool shakeMidiInputWarningShown = false;
+    GrooveHeader grooveHeader;
+    GroovePanel groovePanel;
+    GrooveBrowser grooveBrowser;
+    bool grooveBrowserOpen = false;
+    bool grooveFollowsProjectBpm = true;
+    void refreshGroove();
+    void updateGrooveClock();
+    int grooveNumerator = 4, grooveDenominator = 4, grooveBars = 2;
+    void refreshGrooveLibrary();
+    void stopGroove();
+    void toggleGroove(const GroovePattern&, bool current);
+    std::vector<GroovePattern> libraryGrooves;
+    juce::String auditionedGroove;
+    bool auditioningCurrent = false;
+    uint64_t auditionRequest = 0;
+    uint64_t displayedGrooveRevision = 0;
     SampleGroupSelector sampleGrid;
+    SampleReplacementPicker sampleReplacementPicker;
+    std::vector<PercussionSampleLibrary::MappedSampleGroup> mappedSampleGroups;
+    uint32_t displayedSampleMapRevision = 0;
+    int sampleReplacementSlot = -1;
+    int sampleEffectsGroup = -1;
+    void setSampleReplacementSlot(int slot);
+    void refreshSampleMidiMap();
+    void refreshSamplePickerActivity();
     int livePlayGroup = -1;
     std::unique_ptr<juce::Component> livePlaySurface, livePlayCloseButton;
 #if JUCE_MAC
@@ -451,10 +403,9 @@ private:
     void selectSampleGroupForEditing(int groupIndex);
     SampleEqualiserEditor equaliserEditor;
     SampleWaveformEditor sampleWaveformEditor;
-    NoiseWaveformEditor noiseWaveform;
-    std::unique_ptr<juce::Component> noisePanelSurface;
-    std::unique_ptr<juce::FileChooser> noiseFileChooser;
     std::unique_ptr<CustomLookAndFeel> customLNF;
+    std::unique_ptr<NoisePanel> noisePanel;
+    std::unique_ptr<juce::FileChooser> noiseFileChooser;
     std::vector<SampleSpecificSliderBinding> sampleSpecificSliderBindings;
     std::vector<SampleSpecificEditBinding> sampleSpecificEditBindings;
     std::vector<juce::RangedAudioParameter*> applyToAllParameters;
@@ -468,5 +419,25 @@ private:
     bool noiseFileDragActive = false;
     int displayedSampleGroupIndex = -1;
 
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioPluginAudioProcessorEditor)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginEditorContent)
+};
+
+// The host owns this window size and its DPI transform. User zoom belongs
+// to the single logical-size content component inside it.
+class AudioPluginAudioProcessorEditor final : public juce::AudioProcessorEditor
+{
+public:
+    explicit AudioPluginAudioProcessorEditor(AudioPluginAudioProcessor&);
+    ~AudioPluginAudioProcessorEditor() override;
+
+private:
+    void resized() override;
+    void paint(juce::Graphics&) override;
+    void setScaleFactor(float) override;
+    void visibilityChanged() override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void setZoomPercent(int);
+
+    PluginEditorContent content;
+    int zoomPercent;
 };

@@ -18,6 +18,7 @@ namespace
     const juce::Identifier selectedSampleGroupIndexProperty { "selectedSampleGroupIndex" };
     const juce::Identifier selectedSampleGroupNoteIndexProperty { "selectedSampleGroupNoteIndex" };
     const juce::Identifier selectedSampleGroupPitchIndexProperty { "selectedSampleGroupPitchIndex" };
+    const juce::Identifier sampleAssignmentsType { "SampleAssignments" };
     const juce::Identifier looseTailPercentProperty { "looseTailPercent" };
     const juce::Identifier noiseSourceNameProperty { "noiseSourceName" };
     const juce::Identifier noiseImportedIndexProperty { "noiseImportedIndex" };
@@ -70,12 +71,9 @@ AudioPluginAudioProcessor::AudioPluginAudioProcessor()
     DBG("Added " << sampler.getNumVoices() << " sampler voices");
 
     PercussionSampleLibrary::loadEmbeddedSamples(sampler, percussionOriginalBpm, &sampleGroups);
-    for (const auto& group : sampleGroups)
-    {
-        midiNoteActivity.enableSampleNote(group.midiNote);
-        midiNoteActivity.enableSampleNote(group.downMidiNote);
-        midiNoteActivity.enableSampleNote(group.accentMidiNote);
-    }
+    collectNumberedSamples();
+    applySampleAssignments({});
+    sampler.adoptMidiMap();
     clampSelectedSampleGroupIndex();
     rebuildSampleSpecificCache();
     warpCachePrewarmer = std::make_unique<WarpCachePrewarmer>(
@@ -130,10 +128,166 @@ const std::vector<PercussionSampleLibrary::SampleGroupInfo>& AudioPluginAudioPro
     return sampleGroups;
 }
 
-bool AudioPluginAudioProcessor::isSampleGroupDirectional(int groupIndex) const noexcept
+void AudioPluginAudioProcessor::collectNumberedSamples()
 {
-    return groupIndex >= 0 && groupIndex < static_cast<int>(sampleGroups.size())
-        && sampleGroups[static_cast<size_t>(groupIndex)].hasDirectionalSamples;
+    const int count = static_cast<int>(sampleGroups.size());
+    for (int first = 0; first < count;)
+    {
+        const int number = sampleGroups[static_cast<size_t>(first)].noteIndex;
+        int end = first;
+        juce::String name;
+        do
+        {
+            if (name.isEmpty())
+                name = sampleGroups[static_cast<size_t>(end)].name;
+            ++end;
+        }
+        while (end < count && sampleGroups[static_cast<size_t>(end)].noteIndex == number);
+
+        numberedSamples.push_back({ number, { first, end }, name.isEmpty() ? juce::String(number) : name });
+        first = end;
+    }
+}
+
+std::vector<PercussionSampleLibrary::MappedSampleGroup> AudioPluginAudioProcessor::getMappedSampleGroups() const
+{
+    const std::lock_guard guard(sampleAssignmentMutex);
+    return mappedSampleGroups;
+}
+
+bool AudioPluginAudioProcessor::replaceSample(int slot, int source)
+{
+    const int count = static_cast<int>(numberedSamples.size());
+    if (slot < 0 || slot >= count || source < 0 || source >= count)
+        return false;
+
+    {
+        const std::lock_guard guard(sampleAssignmentMutex);
+        auto updated = sampleAssignments;
+        const auto index = static_cast<size_t>(slot);
+        updated[index] = slot == source ? 0 : source + 1;
+        if (updated[index] == sampleAssignments[index])
+            return true;
+        if (!applySampleAssignments(updated))
+            return false;
+    }
+
+    updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
+    return true;
+}
+
+bool AudioPluginAudioProcessor::applySampleAssignments(const SampleAssignments& assignments)
+{
+    // Caller owns the edit lock or is constructing the processor.
+    std::vector<PercussionSampleLibrary::MappedSampleGroup> mapped;
+    PercussionSynthesiser::MidiMap midiMap {};
+    const auto firstNote = [this] (juce::Range<int> groups)
+    {
+        return sampleGroups[static_cast<size_t>(groups.getStart())].midiNote;
+    };
+    const auto lastNote = [this] (juce::Range<int> groups)
+    {
+        const auto& last = sampleGroups[static_cast<size_t>(groups.getEnd() - 1)];
+        return last.hasDirectionalSamples ? last.downMidiNote : last.midiNote;
+    };
+
+    int shift = 0;
+    for (size_t slot = 0; slot < numberedSamples.size(); ++slot)
+    {
+        const auto destination = numberedSamples[slot].groups;
+        const int assigned = assignments[slot];
+        const auto source = numberedSamples[assigned == 0 ? slot : static_cast<size_t>(assigned - 1)].groups;
+        const int destinationRoot = firstNote(destination);
+        const int sourceRoot = firstNote(source);
+        const int start = destinationRoot + shift;
+        const int width = lastNote(source) - sourceRoot + 1;
+        if (start < PercussionSampleLibrary::firstMidiNote || start + width > 128)
+            return false;
+
+        for (int index = source.getStart(); index < source.getEnd(); ++index)
+        {
+            const auto& pitch = sampleGroups[static_cast<size_t>(index)];
+            const int note = start + pitch.midiNote - sourceRoot;
+            const bool directional = pitch.hasDirectionalSamples;
+            const int down = directional ? note + 1 : -1;
+            const int accent = directional ? PercussionSampleLibrary::getAccentMidiNote(note) : -1;
+            mapped.push_back({ static_cast<int>(slot), index, pitch.pitchIndex, note, down, accent });
+
+            // Keep noise triggers on their original destination pitch where it exists.
+            int noiseNote = destinationRoot;
+            for (int j = destination.getStart(); j < destination.getEnd(); ++j)
+                if (const auto& original = sampleGroups[static_cast<size_t>(j)]; original.pitchIndex == pitch.pitchIndex)
+                {
+                    noiseNote = original.midiNote;
+                    break;
+                }
+
+            PercussionSynthesiser::MidiRoute route;
+            route.slot = static_cast<int>(slot);
+            route.sourceRoot = pitch.midiNote;
+            route.primaryNote = note;
+            route.noiseNote = noiseNote;
+            route.direction = directional ? SampleDirection::up : SampleDirection::none;
+            midiMap[static_cast<size_t>(note)] = route;
+            if (directional)
+            {
+                route.direction = SampleDirection::down;
+                midiMap[static_cast<size_t>(down)] = route;
+                route.accent = true;
+                midiMap[static_cast<size_t>(accent)] = route;
+            }
+        }
+        shift += width - (lastNote(destination) - destinationRoot + 1);
+    }
+
+    sampleAssignments = assignments;
+    mappedSampleGroups = std::move(mapped);
+    sampler.publishMidiMap(midiMap);
+    sampleMapRevision.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+uint32_t AudioPluginAudioProcessor::previewSample(int source, bool held) noexcept
+{
+    if (source < 0 || source >= static_cast<int>(numberedSamples.size()) || isPlaybackBypassed())
+        return 0;
+
+    const int first = numberedSamples[static_cast<size_t>(source)].groups.getStart();
+    const int note = sampleGroups[static_cast<size_t>(first)].midiNote;
+    if (held)
+        return padAudition.startHeldNote(note, 100, true);
+
+    padAudition.triggerNote(note, 100, true);
+    return 0;
+}
+
+bool AudioPluginAudioProcessor::isSamplePitchTriggered(int slot, int sourceGroup) const noexcept
+{
+    if (sourceGroup < 0 || sourceGroup >= static_cast<int>(sampleGroups.size()) || isPlaybackBypassed())
+        return false;
+
+    const int root = sampleGroups[static_cast<size_t>(sourceGroup)].midiNote;
+    return std::any_of(playheadVoices.begin(), playheadVoices.end(),
+        [slot, root] (const auto* voice) { return voice->isSamplePitchTriggered(slot, root); });
+}
+
+bool AudioPluginAudioProcessor::isSampleTriggeredFromMidi(int source) const noexcept
+{
+    if (source < 0 || source >= static_cast<int>(numberedSamples.size()) || isPlaybackBypassed())
+        return false;
+
+    const auto groups = numberedSamples[static_cast<size_t>(source)].groups;
+    const int first = sampleGroups[static_cast<size_t>(groups.getStart())].midiNote;
+    const int last = sampleGroups[static_cast<size_t>(groups.getEnd() - 1)].midiNote;
+    return std::any_of(playheadVoices.begin(), playheadVoices.end(),
+        [first, last] (const auto* voice) { return voice->isSourceTriggeredFromMidi(first, last); });
+}
+
+juce::Range<int> AudioPluginAudioProcessor::getVelocityGroupRange(int sourceGroup, int layer) const noexcept
+{
+    return sourceGroup >= 0 && sourceGroup < static_cast<int>(sampleGroups.size())
+        ? sampler.getVelocityGroupRange(sampleGroups[static_cast<size_t>(sourceGroup)].midiNote, layer)
+        : juce::Range<int>();
 }
 
 void AudioPluginAudioProcessor::setLoosePercent(int amount)
@@ -484,6 +638,19 @@ void AudioPluginAudioProcessor::refreshFormantBypassTarget() noexcept
     });
 }
 
+void AudioPluginAudioProcessor::timerCallback()
+{
+    reportFormantLatency();
+    grooves.drain();
+    grooves.refreshRecording(groovePlayer);
+    const auto revision = grooves.revision();
+    if (revision != reportedGrooveRevision)
+    {
+        reportedGrooveRevision = revision;
+        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
+    }
+}
+
 void AudioPluginAudioProcessor::reportFormantLatency()
 {
     // The host can prepare on a different thread from the timer. Serialize
@@ -498,6 +665,8 @@ void AudioPluginAudioProcessor::reportFormantLatency()
 void AudioPluginAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     hostRecording.store(false, std::memory_order_relaxed);
+    groovePlayer.reset();
+    sampler.stopGrooveVoices();
     shakeMidiTake.finish();
     preparedFormantLatency = FormantShifter::latencySamples + PsolaFormantShifter::latencyForSampleRate(sampleRate);
     refreshFormantBypassTarget();
@@ -508,14 +677,12 @@ void AudioPluginAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     shakeMidi.prepare(sampleRate);
     padAudition.prepare(sampleRate);
     inputTrigger.prepare(sampleRate);
-#if JUCE_DEBUG
-    inputControlTraceFrame = 0;
-#endif
     inputControlResetGeneration.fetch_add(1, std::memory_order_relaxed);
     sampleSpectrum.sampleRate.store(static_cast<float>(SampleEqualiser::validSampleRate(sampleRate)),
                                     std::memory_order_relaxed);
     rzhavProcessor.prepare(sampleRate);
     backgroundNoise.prepare(sampleRate);
+    metronome.prepare(SampleEqualiser::validSampleRate(sampleRate));
     noiseSidechain.prepare(sampleRate);
     ottProcessor.prepare(sampleRate, ottAmountParam != nullptr
         ? ottAmountParam->load(std::memory_order_relaxed) : PluginParameters::ottAmountDefault);
@@ -530,6 +697,8 @@ void AudioPluginAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
 void AudioPluginAudioProcessor::releaseResources()
 {
     hostRecording.store(false, std::memory_order_relaxed);
+    groovePlayer.reset();
+    sampler.stopGrooveVoices();
     shakeMidiTake.finish();
     shakeMidi.resetForPlayback();
     padAudition.resetForPlayback();
@@ -539,6 +708,7 @@ void AudioPluginAudioProcessor::releaseResources()
     rzhavProcessor.reset();
     ottProcessor.reset();
     backgroundNoise.reset();
+    metronome.reset();
     noiseSidechain.reset();
 }
 
@@ -551,23 +721,6 @@ bool AudioPluginAudioProcessor::isBusesLayoutSupported(const BusesLayout& layout
     const auto input = layouts.getMainInputChannelSet();
     return input.isDisabled() || input == juce::AudioChannelSet::mono() || input == juce::AudioChannelSet::stereo();
 }
-
-#if JUCE_DEBUG
-void AudioPluginAudioProcessor::traceInputControl(InputControlTraceEvent::Kind kind, int position, int note,
-                                                 int velocity, int channel, bool trackMidi, float peak) noexcept
-{
-    const auto write = inputControlTraceFifo.write(1);
-    if (write.blockSize1 == 0)
-    {
-        inputControlTraceDropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    inputControlTrace[static_cast<size_t>(write.startIndex1)] = {
-        kind, inputControlTraceFrame + static_cast<uint64_t>(position), getSampleRate(),
-        peak, note, velocity, channel, trackMidi
-    };
-}
-#endif
 
 void AudioPluginAudioProcessor::collectInputTriggers(const juce::AudioBuffer<float>& input, int channels,
                                                      uint64_t target, double nowMs) noexcept
@@ -596,15 +749,6 @@ void AudioPluginAudioProcessor::collectInputTriggers(const juce::AudioBuffer<flo
                 level = juce::jmax(level, std::abs(sample));
         }
         const int velocity = inputTrigger.process(level);
-#if JUCE_DEBUG
-        if (velocity != 0)
-        {
-            const bool suppressed = velocity == InputTrigger::suppressedRetrigger;
-            const auto kind = suppressed ? InputControlTraceEvent::Kind::suppressedRetrigger
-                                         : InputControlTraceEvent::Kind::onset;
-            traceInputControl(kind, frame, note, suppressed ? 0 : velocity, 0, trackMidi, inputTrigger.getPeak());
-        }
-#endif
         if (velocity > 0 && hits < ShakeMidiState::maxTriggersPerBlock)
         {
             if (trackMidi)
@@ -626,6 +770,14 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
                                              juce::MidiBuffer& midiMessages)
 {
     auto buffer = getBusBuffer(processBuffer, false, 0);
+    using NoteInput = PercussionSynthesiser::NoteInput;
+    if (sampler.adoptMidiMap())
+    {
+        sampler.resetPlaybackSequence();
+        shakeMidi.resetForPlayback();
+        inputTrigger.reset();
+        inputControlResetGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
     samplePlaybackBypassed.store(false, std::memory_order_relaxed);
     juce::ScopedNoDenormals noDenormals;
     refreshFormantBypassTarget();
@@ -639,6 +791,22 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     const bool takeStarted = shakeMidiTake.beginBlock(tempo.hostPositionAvailable, tempo.playing,
         tempo.recording, buffer.getNumSamples(), getSampleRate(), tempo.bpm, nowSec * 1000.0,
         tempo.hostPpqAvailable, tempo.ppqPosition);
+    grooveMeter.store(tempo.meter, std::memory_order_relaxed);
+    const auto stopGroove = [this]
+    {
+        sampler.stopGrooveVoices();
+        metronome.reset();
+    };
+    groovePlayer.beginBlock(getSampleRate(), tempo.bpm, stopGroove);
+    grooves.publishClock(groovePlayer, buffer.getNumSamples());
+    const auto captureGroove = [&](const juce::MidiMessage& message, int position)
+    {
+        if (!groovePlayer.recordingEpoch() || buffer.getNumSamples() == 0) return;
+        const int pitch = message.getNoteNumber();
+        const auto serial = grooves.capture(message, position, sampler.getMidiRoute(pitch).slot, groovePlayer);
+        if (serial && groovePlayer.punch(pitch, serial))
+            sampler.dispatchMidi(juce::MidiMessage::noteOff(15, pitch), NoteInput::padAudition);
+    };
     const bool shakeReset = shakeSequenceResetRequested.exchange(false, std::memory_order_acquire);
     if (tempo.transportStarted || takeStarted || shakeReset)
     {
@@ -649,10 +817,6 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     const int inputChannels = getMainBusNumInputChannels();
     const bool inputControl = (inputTarget & 0xff) != 0;
     const bool detectInput = inputControl && inputChannels > 0;
-#if JUCE_DEBUG
-    const int inputTraceNote = static_cast<int>(inputTarget & 0xff) - 1;
-    const bool inputTraceTrackMidi = (inputTarget & inputControlTrackMidiBit) != 0;
-#endif
     shakeMidi.beginBlock(buffer.getNumSamples(), !inputControl && !isShakeUsingVirtualMidi(),
                          nowSec * 1000.0, detectInput && (inputTarget & inputControlTrackMidiBit) == 0);
     padAudition.beginBlock(buffer.getNumSamples(), true, nowSec * 1000.0);
@@ -699,6 +863,7 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     const auto incomingPosition = [&]() noexcept
     {
         const int position = juce::jlimit(0, buffer.getNumSamples(), (*midi).samplePosition);
+        if (groovePlayer.recordingEpoch()) return position;
         // Preserve JUCE's default 32-frame event coalescing, independently of
         // our scratch-buffer boundaries. The first rendered interval is exact.
         return position - lastMidiRenderPosition < (firstMidiInterval ? 1 : 32)
@@ -706,7 +871,8 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     };
     const auto hasMidi = [&]() noexcept
     {
-        return midi != midiEnd || shakeEvent < shakeMidi.size() || auditionEvent < padAudition.size();
+        return midi != midiEnd || shakeEvent < shakeMidi.size() || auditionEvent < padAudition.size()
+            || groovePlayer.nextPosition() < buffer.getNumSamples();
     };
     const auto nextGeneratedEvent = [&]() noexcept -> std::pair<const ShakeMidiState::Event*, bool>
     {
@@ -720,17 +886,29 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     {
         const int incoming = midi != midiEnd ? incomingPosition() : buffer.getNumSamples();
         const auto* generated = nextGeneratedEvent().first;
-        return generated != nullptr ? juce::jmin(incoming, generated->position) : incoming;
+        const int next = generated != nullptr ? juce::jmin(incoming, generated->position) : incoming;
+        return juce::jmin(next, groovePlayer.nextPosition());
     };
     const auto dispatch = [&]
     {
         const auto [generated, isAudition] = nextGeneratedEvent();
+        const int groovePosition = groovePlayer.nextPosition();
+        if (groovePosition < buffer.getNumSamples() && (midi == midiEnd || groovePosition <= incomingPosition())
+            && (generated == nullptr || groovePosition <= generated->position))
+        {
+            groovePlayer.dispatch([this](const juce::MidiMessage& event)
+            { sampler.dispatchMidi(event, NoteInput::padAudition); }, stopGroove);
+            return;
+        }
         if (generated != nullptr && (midi == midiEnd || generated->position <= incomingPosition()))
         {
             if (isAudition)
             {
                 ++auditionEvent;
-                sampler.dispatchMidi(generated->message);
+                if (!generated->previewOriginal)
+                    captureGroove(generated->message, generated->position);
+                sampler.dispatchMidi(generated->message,
+                    generated->previewOriginal ? NoteInput::replacementPreview : NoteInput::padAudition);
                 return;
             }
             ++shakeEvent;
@@ -738,14 +916,14 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
             if (event.resetSequence)
                 sampler.resetPlaybackSequence();
             const auto& message = event.message;
-#if JUCE_DEBUG
-            if (inputControl && message.isNoteOn() && message.getNoteNumber() == inputTraceNote)
-                traceInputControl(InputControlTraceEvent::Kind::localNoteOn, event.position,
-                                  inputTraceNote, message.getVelocity(), message.getChannel(), inputTraceTrackMidi);
-#endif
-            midiNoteActivity.handleMidiMessage(message);
-            sampler.dispatchMidi(message);
-            shakeMidiTake.capture(message, event.position);
+            const bool mappedNote = message.isNoteOn() && sampler.getMidiRoute(message.getNoteNumber()).slot >= 0;
+            midiNoteActivity.handleMidiMessage(message, mappedNote);
+            sampler.dispatchMidi(message, NoteInput::local);
+            if (mappedNote || message.isNoteOff())
+            {
+                shakeMidiTake.capture(message, event.position);
+                captureGroove(message, event.position);
+            }
             return;
         }
         const int position = incomingPosition();
@@ -758,23 +936,21 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
             if (message.isNoteOn())
             {
                 const int note = message.getNoteNumber();
-#if JUCE_DEBUG
-                if (inputControl && midiNoteActivity.isSampleNote(note))
-                    traceInputControl(InputControlTraceEvent::Kind::incomingNoteOn, position,
-                                      note, message.getVelocity(), message.getChannel(), inputTraceTrackMidi);
-#endif
                 if (note >= 0 && note < 128)
                     incomingNoteOnGenerations[static_cast<size_t>(note)].fetch_add(1, std::memory_order_relaxed);
             }
-            if (message.isNoteOn() && midiNoteActivity.isSampleNote(message.getNoteNumber())
-                && sampler.getGroupRootNote(message.getNoteNumber()) != spectrumNote)
+            const auto route = message.isNoteOn() ? sampler.getMidiRoute(message.getNoteNumber())
+                                                  : PercussionSynthesiser::MidiRoute {};
+            const bool mappedNote = route.slot >= 0;
+            if (mappedNote && route.sourceRoot != spectrumNote)
                 shakeMidi.resetForPlayback();
-            midiNoteActivity.handleMidiMessage(message);
-            sampler.dispatchMidi(message);
-            if (((message.isNoteOn() || message.isNoteOff())
-                    && midiNoteActivity.isSampleNote(message.getNoteNumber()))
-                || message.isAllNotesOff() || message.isAllSoundOff())
+            midiNoteActivity.handleMidiMessage(message, mappedNote);
+            sampler.dispatchMidi(message, NoteInput::midi);
+            if (mappedNote || message.isNoteOff() || message.isAllNotesOff() || message.isAllSoundOff())
+            {
                 shakeMidiTake.capture(message, position);
+                captureGroove(message, position);
+            }
         }
     };
 
@@ -811,11 +987,24 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     while (hasMidi())
         dispatch();
     sampleSpectrum.endBlock();
+    if (groovePlayer.recordingEpoch())
+    {
+        int rendered = 0;
+        bool clickStarted = false;
+        const int latency = activeFormantLatency.load(std::memory_order_relaxed);
+        groovePlayer.forEachMetronomeClick(buffer.getNumSamples(), [&](int frame, bool downbeat) noexcept
+        {
+            clickStarted |= metronome.mix(buffer, rendered, frame - rendered);
+            metronome.trigger(downbeat, latency);
+            rendered = frame;
+        });
+        clickStarted |= metronome.mix(buffer, rendered, buffer.getNumSamples() - rendered);
+        if (clickStarted)
+            metronomeClickGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
+    groovePlayer.endBlock(buffer.getNumSamples());
     shakeMidiTake.endBlock();
     shakeMidi.writeOutput(midiMessages, wrapperType == wrapperType_VST3 || wrapperType == wrapperType_AudioUnit);
-#if JUCE_DEBUG
-    inputControlTraceFrame += static_cast<uint64_t>(buffer.getNumSamples());
-#endif
 }
 
 //==============================================================================
@@ -828,6 +1017,9 @@ void AudioPluginAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& p
             hostRecording.store(position->getIsRecording(), std::memory_order_relaxed);
     if (!samplePlaybackBypassed.exchange(true, std::memory_order_relaxed))
     {
+        groovePlayer.reset();
+        sampler.stopGrooveVoices();
+        metronome.reset();
         shakeMidiTake.finish();
         shakeMidi.resetForPlayback();
         padAudition.resetForPlayback();
@@ -838,18 +1030,15 @@ void AudioPluginAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& p
     shakeMidi.beginBlock(processBuffer.getNumSamples(), false, nowMs);
     padAudition.beginBlock(processBuffer.getNumSamples(), false, nowMs);
     for (int i = 0; i < padAudition.size(); ++i)
-        sampler.dispatchMidi(padAudition.get(i).message);
+        sampler.dispatchMidi(padAudition.get(i).message, PercussionSynthesiser::NoteInput::padAudition);
     for (int i = 0; i < shakeMidi.size(); ++i)
     {
         midiNoteActivity.handleMidiMessage(shakeMidi.get(i).message);
-        sampler.dispatchMidi(shakeMidi.get(i).message);
+        sampler.dispatchMidi(shakeMidi.get(i).message, PercussionSynthesiser::NoteInput::local);
     }
     shakeMidi.writeOutput(midiMessages, wrapperType == wrapperType_VST3 || wrapperType == wrapperType_AudioUnit);
     // The input bus supplies trigger audio only. Keep the output silent in bypass.
     getBusBuffer(processBuffer, false, 0).clear();
-#if JUCE_DEBUG
-    inputControlTraceFrame += static_cast<uint64_t>(processBuffer.getNumSamples());
-#endif
     sampleSpectrum.beginBlock(0, -1);
     backgroundNoise.reset();
     noiseSidechain.reset();
@@ -911,6 +1100,47 @@ void AudioPluginAudioProcessor::importNoiseFile(const juce::File& file)
     updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
 }
 
+void AudioPluginAudioProcessor::writeSampleAssignments(juce::ValueTree& state) const
+{
+    const std::lock_guard guard(sampleAssignmentMutex);
+    juce::ValueTree assignments(sampleAssignmentsType);
+    for (size_t i = 0; i < numberedSamples.size(); ++i)
+        if (const int encoded = sampleAssignments[i]; encoded != 0)
+        {
+            juce::ValueTree entry("Assignment");
+            entry.setProperty("slotNote", numberedSamples[i].number, nullptr);
+            entry.setProperty("sourceNote", numberedSamples[static_cast<size_t>(encoded - 1)].number, nullptr);
+            assignments.appendChild(entry, nullptr);
+        }
+    if (assignments.getNumChildren() > 0)
+        state.appendChild(assignments, nullptr);
+}
+
+void AudioPluginAudioProcessor::restoreSampleAssignments(const juce::ValueTree& state)
+{
+    const auto findSample = [this] (int number)
+    {
+        const auto found = std::find_if(numberedSamples.begin(), numberedSamples.end(),
+            [number] (const auto& sample) { return sample.number == number; });
+        return found == numberedSamples.end() ? -1 : static_cast<int>(found - numberedSamples.begin());
+    };
+
+    SampleAssignments assignments {};
+    for (const auto& entry : state.getChildWithName(sampleAssignmentsType))
+    {
+        if (!entry.hasType("Assignment"))
+            continue;
+        // Older RP state also stores pitch indices. The numbered sample is now the unit of assignment.
+        const int slot = findSample(static_cast<int>(entry.getProperty("slotNote", -1)));
+        const int source = findSample(static_cast<int>(entry.getProperty("sourceNote", -1)));
+        if (slot >= 0 && source >= 0)
+            assignments[static_cast<size_t>(slot)] = slot == source ? 0 : source + 1;
+    }
+    const std::lock_guard guard(sampleAssignmentMutex);
+    if (assignments != sampleAssignments && !applySampleAssignments(assignments))
+        applySampleAssignments({});
+}
+
 void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     storeSampleSpecificCache();
@@ -946,6 +1176,8 @@ void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     }
 
     sampleSpecificParameters.writeToPluginState(state);
+    writeSampleAssignments(state);
+    grooves.writeState(state);
 
     if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
@@ -1033,6 +1265,9 @@ void AudioPluginAudioProcessor::setStateInformation(const void* data, int sizeIn
                     depthState.setProperty("value", 0.0f, nullptr);
                 }
             }
+            auto groove = restoredState.getChildWithName("Groove");
+            grooves.restore(groove, groovePlayer);
+            if (groove.isValid()) restoredState.removeChild(groove, nullptr);
             backgroundNoise.restoreImportedState(restoredState);
             // The noise loader owns this large payload, not APVTS's live tree.
             restoredState.removeChild(restoredState.getChildWithName("ImportedNoise"), nullptr);
@@ -1062,6 +1297,8 @@ void AudioPluginAudioProcessor::setStateInformation(const void* data, int sizeIn
                 restoredState.setProperty(looseTailPercentProperty, juce::roundToInt((oldPercent - 100) * 100.0 / 130.0), nullptr);
             }
             restoredState.removeProperty("loosePercent", nullptr);
+            restoreSampleAssignments(restoredState);
+            restoredState.removeChild(restoredState.getChildWithName(sampleAssignmentsType), nullptr);
             parameters.replaceState(restoredState);
             // Older numbered virtual routes all map to the single input.
             virtualMidiInput.store(juce::jlimit(0, 1,

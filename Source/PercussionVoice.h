@@ -38,9 +38,17 @@ public:
                    int currentPitchWheelPosition) override;
 
     void stopNote(float velocity, bool allowTailOff) override;
-    // JUCE can hard-stop the old note before startNote consumes this flag.
-    void setNextNoteAccent() noexcept { nextNoteAccent = true; }
-    bool isPlayingDirectionalSample(int midiNote, SampleDirection direction) const noexcept;
+    // JUCE can hard-stop the old note before startNote consumes this context.
+    void setNextNoteContext(int slot, int noiseNote, bool fromMidi, bool accent, bool audition) noexcept
+    {
+        nextSlot = slot;
+        nextNoiseNote = noiseNote;
+        nextFromMidi = fromMidi;
+        nextNoteAccent = accent;
+        nextAudition = audition;
+    }
+    bool isAuditionVoice() const noexcept { return playingAudition; }
+    bool isPlayingDirectionalSample(int slot, int sourceRoot, SampleDirection direction) const noexcept;
     void fadeOutForOppositeSample(double incomingTransientMs, double tailFraction, double samplesPerMs) noexcept;
 
     void pitchWheelMoved(int newPitchWheelValue) override;
@@ -65,6 +73,9 @@ public:
         float progress;
     };
     PlayheadSnapshot getPlayheadSnapshot() const noexcept;
+    bool isSamplePitchTriggered(int slot, int sourceRoot) const noexcept;
+    bool isSourceTriggeredFromMidi(int firstSourceRoot, int lastSourceRoot) const noexcept;
+    void clearTriggerActivity() noexcept { triggerActivity.store(0, std::memory_order_relaxed); }
 
     void setSampleSpectrum(SampleSpectrum* spectrum) noexcept { sampleSpectrum = spectrum; }
     void setNoiseSidechain(NoiseSidechain* detector) noexcept { noiseSidechain = detector; }
@@ -180,10 +191,18 @@ private:
     std::atomic<uint64_t>* playheadSequenceCounter = nullptr;
     // High 40 bits: note-on order. Next 8: MIDI note + 1. Low 16: trimmed-region progress.
     std::atomic<uint64_t> playheadSnapshot { 0 };
+    std::atomic<unsigned> triggerActivity { 0 };
     uint64_t playheadSequence = 0;
     double notePitchRatio = 1.0;
     bool noteTapeMode = false;
     bool nextNoteAccent = false;
+    bool nextFromMidi = false;
+    bool nextAudition = false;
+    bool playingAudition = false;
+    int nextSlot = -1;
+    int playingSlot = -1;
+    int nextNoiseNote = -1;
+    int playingNoiseNote = -1;
     double noteMinimumStartSeconds = 0.0;
     float noteTrimStart = 0.0f;
     float noteTrimEndSeconds = 0.0f;

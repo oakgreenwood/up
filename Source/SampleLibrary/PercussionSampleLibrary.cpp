@@ -11,8 +11,6 @@
 
 namespace
 {
-    constexpr int firstSampleMidiNote = 48;
-
     struct ParsedSampleResource
     {
         juce::String resourceName;
@@ -109,12 +107,6 @@ namespace
 
         return sampleResources;
     }
-    int getAccentMidiNote(int rootNote) noexcept
-    {
-        // Directional roots are at least two notes apart. Map each pair's
-        // position to a unique accent note below the regular sample map.
-        return firstSampleMidiNote - 1 - (rootNote - firstSampleMidiNote) / 2;
-    }
 }
 
 namespace PercussionSampleLibrary
@@ -128,7 +120,7 @@ namespace PercussionSampleLibrary
         for (const auto& resource : resources)
         {
             const int mapped = getMappedNoteIndex(resource.parsed, maxPitchIndexByNoteIndex, directionalGroups);
-            const int note = firstSampleMidiNote + mapped - 1;
+            const int note = firstMidiNote + mapped - 1;
             const bool directional = directionalGroups.at({ resource.parsed.noteIndex, resource.parsed.pitchIndex });
             if (note >= 0 && note + (directional ? 1 : 0) < 128)
             {
@@ -189,7 +181,7 @@ namespace PercussionSampleLibrary
             }
 
             const int mappedNoteIndex = getMappedNoteIndex(parsed, maxPitchIndexByNoteIndex, directionalGroups);
-            const int midiNote = firstSampleMidiNote + mappedNoteIndex - 1;
+            const int midiNote = firstMidiNote + mappedNoteIndex - 1;
             const bool directional = directionalGroups.at({ parsed.noteIndex, parsed.pitchIndex });
             if (midiNote < 0 || midiNote + (directional ? 1 : 0) > 127)
             {
@@ -235,20 +227,19 @@ namespace PercussionSampleLibrary
                                          parsed.velocityGroupIndex,
                                          parsed.variationIndex,
                                          parsed.direction);
+            if (group.name.isEmpty() && sound->metadata != nullptr)
+                group.name = sound->metadata->name;
             DBG("  Added PercussionSound for " << sampleResource.cleanName);
         }
 
-        for (const auto& entry : sampleGroupsByMappedNoteIndex)
-            if (entry.second.hasDirectionalSamples)
-                sampler.registerDirectionalNotePair(entry.second.midiNote, entry.second.accentMidiNote);
         sampler.finalizeLayerMappings();
 
         if (loadedSampleGroups != nullptr)
         {
             loadedSampleGroups->reserve(sampleGroupsByMappedNoteIndex.size());
 
-            for (const auto& entry : sampleGroupsByMappedNoteIndex)
-                loadedSampleGroups->push_back(entry.second);
+            for (auto& entry : sampleGroupsByMappedNoteIndex)
+                loadedSampleGroups->push_back(std::move(entry.second));
         }
 
         DBG("Total sampler sounds loaded: " << sampler.getNumSounds());
