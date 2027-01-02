@@ -10,7 +10,7 @@
 // until the next exchange and never releases the vectors' storage.
 class GroovePlayer
 {
-    struct Event { double beat; int pitch, velocity; };
+    struct Event { double beat; int pitch, velocity, slot; };
     struct Timeline
     {
         std::vector<Event> events;
@@ -22,7 +22,8 @@ class GroovePlayer
 
 public:
     uint64_t publish(const GroovePattern* pattern, uint64_t refreshRequest = 0,
-                     uint64_t recordingEpoch = 0, uint64_t capturedThrough = 0)
+                     uint64_t recordingEpoch = 0, uint64_t capturedThrough = 0,
+                     const std::array<int, 128>* slotForPitch = nullptr)
     {
         const std::lock_guard lock(writerMutex);
         if (refreshRequest && !isRequested(refreshRequest)) return 0;
@@ -45,8 +46,9 @@ public:
             for (const auto& note : pattern->notes)
             {
                 if (note.start >= timeline.length) continue;
-                timeline.events.push_back({note.start, note.pitch, note.velocity});
-                timeline.events.push_back({juce::jmin(note.end, timeline.length), note.pitch, 0});
+                const int slot = slotForPitch ? note.instrumentSlot(*slotForPitch) : -1;
+                timeline.events.push_back({note.start, note.pitch, note.velocity, slot});
+                timeline.events.push_back({juce::jmin(note.end, timeline.length), note.pitch, 0, slot});
             }
             std::stable_sort(timeline.events.begin(), timeline.events.end(), [](const Event& a, const Event& b)
             { return a.beat < b.beat || (a.beat == b.beat && a.velocity < b.velocity); });
@@ -75,6 +77,16 @@ public:
         const auto& t = timeline();
         const double beat = cursor < t.events.size() ? t.events[cursor].beat : t.length;
         return positionForBeat(loopStart + beat);
+    }
+
+    bool inputFirstOnTie(int position) const noexcept
+    {
+        if (!recordingEpoch()) return false;
+        const auto& t = timeline();
+        // A loop boundary and its note-offs must run before the first hit of
+        // the next pass. Within a pass, let live input punch out tied hits.
+        return cursor < t.events.size() && t.events[cursor].velocity > 0
+            && beatAt(position) < loopStart + t.length;
     }
 
     template<typename Click>
@@ -108,9 +120,11 @@ public:
         else
         {
             const auto& event = t.events[cursor++];
-            if (punched[size_t(event.pitch)] <= t.capturedThrough || event.velocity == 0)
+            if (event.velocity == 0 || !juce::isPositiveAndBelow(event.slot, 128)
+                || punched[size_t(event.slot)] <= t.capturedThrough)
             {
                 sounding.set(size_t(event.pitch), event.velocity != 0);
+                soundingSlots[size_t(event.pitch)] = event.slot;
                 send(event.velocity > 0 ? juce::MidiMessage::noteOn(15, event.pitch, juce::uint8(event.velocity))
                                         : juce::MidiMessage::noteOff(15, event.pitch));
             }
@@ -122,15 +136,37 @@ public:
         }
     }
 
-    bool punch(int pitch, uint64_t serial) noexcept
+    template<typename Release>
+    void punch(int slot, uint64_t serial, Release release)
     {
-        if (!playing || !timeline().recordingEpoch || !juce::isPositiveAndBelow(pitch, 128)) return false;
-        auto& muted = punched[size_t(pitch)];
-        if (std::exchange(muted, serial) > timeline().capturedThrough || !sounding.test(size_t(pitch))) return false;
-        sounding.reset(size_t(pitch));
-        return true;
+        if (!recordingEpoch() || !juce::isPositiveAndBelow(slot, 128)) return;
+        auto& muted = punched[size_t(slot)];
+        if (std::exchange(muted, serial) > timeline().capturedThrough || sounding.none()) return;
+
+        for (size_t pitch = 0; pitch < soundingSlots.size(); ++pitch)
+            if (sounding.test(pitch) && soundingSlots[pitch] == slot)
+            {
+                sounding.reset(pitch);
+                release(int(pitch));
+            }
     }
-    void endBlock(int frames) noexcept { if (playing) blockStart += frames * step; }
+    void endBlock(int frames) noexcept
+    {
+        if (!playing || frames <= 0) return;
+        blockStart += frames * step;
+        const auto& t = timeline();
+        if (t.recordingEpoch == 0)
+        {
+            const auto phase = std::fmod(blockStart, t.length) / t.length;
+            // Publish the request and its fractional loop position together.
+            auditionClock.store((t.request << 16) | uint64_t(phase * 65535.0), std::memory_order_relaxed);
+        }
+    }
+    double auditionPosition(uint64_t request) const noexcept
+    {
+        const auto clock = auditionClock.load(std::memory_order_relaxed);
+        return request && (clock >> 16) == request ? double(clock & 0xffff) / 65535.0 : -1.0;
+    }
     void reset() noexcept
     {
         playing = false;
@@ -190,11 +226,12 @@ private:
     std::mutex writerMutex;
     std::array<Timeline, 3> timelines;
     int writer = 0, reader = 1, dispatched = 0;
-    std::atomic<uint64_t> pending {2};
+    std::atomic<uint64_t> pending {2}, auditionClock {0};
     bool playing = false;
     size_t cursor = 0;
     std::array<uint64_t, 128> punched {};
     std::bitset<128> sounding;
+    std::array<int, 128> soundingSlots {};
     double blockStart = 0, loopStart = 0, step = 1;
     double nextClickBeat = 0;
     int clickInBar = 0;

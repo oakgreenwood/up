@@ -543,15 +543,32 @@ identity and realtime cache. Both voices use the source root for cache reads.
 Adding or removing a directional slot shifts later assignments. Saved sample
 effects follow their source, and existing MIDI clips retain their physical pitches.
 
-## Groove library and project recall
+## Presets and groove recall
 
-The processor owns one working groove. A clean selection serializes its library
-ID and display name in a Groove child of the APVTS snapshot. Renaming a user
-groove keeps its file ID. A draft also embeds its MIDI data, including the tempo,
-meter, pad tracks and displayed name. Restoring the project uses the draft
-even if the library file moved. Older projects open with no selection.
-A clean reference to a missing file retains its name and has no playable notes.
-The save callback drains published MIDI input even with the editor closed.
+User preset files are stored in `shroomnoise/ulichpercs/Presets` under the platform's
+application data folder, alongside `Grooves`. A preset contains the APVTS snapshot,
+per-sample values, sample assignments and their resulting note map, imported
+noise, the working groove and its list. Fixed BPM is stored with the groove.
+Project-sync mode follows the host BPM. A new groove starts with the host meter
+and keeps its saved meter. Init uses the processor's
+startup snapshot and has no patterns. The DAW project also stores the current
+preset name, saved revision and change comparison value alongside its own copy
+of the settings. A project recalls its settings without the preset file.
+Selecting a sample for viewing and changing the Live insertion token do not
+trigger the preset save prompt. Writes replace a temporary file under the preset
+library lock, and Save checks whether the loaded revision has changed on disk.
+See the [preset realtime audit](realtime-audio-audit-presets.md).
+
+`Groove` stores the working pattern and `GrooveList` stores the preset's patterns.
+Both embed groove metadata and MIDI notes with their original channel, pitch,
+velocity, pad and beat timing. Closing the editor finalizes the take and keeps
+its captured notes in the working pattern. The save callback can serialize the
+working pattern with the editor closed. The old `Groove` library reference and embedded MIDI draft
+formats are accepted, and a recalled legacy pattern is included in the new list.
+A missing legacy library file retains its name. Saving a groove to the shared
+MIDI library requires at least one note and adds the groove to the current
+preset's list. Preset save can recall an empty working setup without adding it
+to that list.
 
 Editing the groove BPM or restoring project sync marks the working groove dirty.
 Drafts and library saves store fixed-tempo mode in a MIDI text event. A groove
@@ -564,8 +581,10 @@ The writer rechecks the name under a library lock at first save. Saving a
 factory groove produces a user copy. Saving edits based on an older user
 revision also creates a copy if another instance has since saved the original.
 Fixed-length grooves store their bar count in a MIDI text event. Earlier MIDI
-files retain their inferred whole-bar length for audition. Setup offers the next
-supported bar count, capped at eight. Changing the loop window preserves notes
-outside it in the working pattern, library and project state. MIDI drag exports
+files retain their inferred whole-bar length for audition and recording.
+Empty patterns allow edits to bars and meter while stopped. With no working
+pattern, changing either setting creates a draft using the displayed timing.
+Opening the empty card does not create or save a pattern.
+Projects restore these controls when the saved pattern is still empty. MIDI drag exports
 only the selected window. Count-in, recording state, cursor and per-pass undo
-are temporary. Project recall returns to the normal groove card.
+are temporary. Project recall opens the groove card stopped.

@@ -49,6 +49,95 @@ juce::String nextName(const std::vector<GroovePattern>& entries)
     }
     return "New pattern " + juce::String(largest + 1);
 }
+
+bool isPresetPattern(const juce::String& id)
+{
+    return id.startsWith("Preset/") && validId(id.substring(7));
+}
+
+void rememberPattern(std::vector<GroovePattern>& entries, GroovePattern pattern)
+{
+    if (pattern.id.isEmpty() || pattern.name.isEmpty()) return;
+    const auto found = std::find_if(entries.begin(), entries.end(), [&] (const auto& entry)
+    { return entry.id == pattern.id; });
+    if (found == entries.end()) entries.push_back(std::move(pattern));
+    else *found = std::move(pattern);
+}
+
+juce::ValueTree writeEmbeddedPattern(const GroovePattern& pattern, const juce::Identifier& type)
+{
+    juce::ValueTree entry(type);
+    entry.setProperty("id", pattern.id, nullptr);
+    entry.setProperty("name", pattern.name, nullptr);
+    entry.setProperty("libraryVersion", pattern.libraryVersion, nullptr);
+    entry.setProperty("bpm", pattern.bpm, nullptr);
+    entry.setProperty("followsProjectBpm", pattern.followsProjectBpm, nullptr);
+    entry.setProperty("length", pattern.length, nullptr);
+    entry.setProperty("numerator", pattern.numerator, nullptr);
+    entry.setProperty("denominator", pattern.denominator, nullptr);
+    entry.setProperty("bars", pattern.bars, nullptr);
+    entry.setProperty("dirty", pattern.dirty, nullptr);
+    if (!pattern.notes.empty())
+    {
+        juce::MemoryOutputStream notes;
+        for (const auto& note : pattern.notes)
+        {
+            notes.writeDouble(note.start);
+            notes.writeDouble(note.end);
+            notes.writeInt(note.pitch);
+            notes.writeInt(note.velocity);
+            notes.writeInt(note.channel);
+            notes.writeInt(note.slot);
+        }
+        entry.setProperty("notes", notes.getMemoryBlock(), nullptr);
+    }
+    return entry;
+}
+
+GroovePattern readEmbeddedPattern(const juce::ValueTree& entry)
+{
+    GroovePattern pattern;
+    pattern.name = entry.getProperty("name").toString();
+    const auto id = entry.getProperty("id").toString();
+    if (isPresetPattern(id) || libraryFile(id) != juce::File()) pattern.id = id;
+    pattern.libraryVersion = entry.getProperty("libraryVersion").toString();
+    const auto bpm = static_cast<double>(entry.getProperty("bpm", 120.0));
+    if (std::isfinite(bpm))
+        pattern.bpm = juce::jlimit(double(GroovePattern::minimumBpm), double(GroovePattern::maximumBpm), bpm);
+    pattern.followsProjectBpm = static_cast<bool>(entry.getProperty("followsProjectBpm", true));
+    constexpr double maximumBeat = 68000.0;
+    const auto length = static_cast<double>(entry.getProperty("length", 0.0));
+    if (std::isfinite(length)) pattern.length = juce::jlimit(0.0, maximumBeat, length);
+    pattern.numerator = juce::jlimit(1, 255, static_cast<int>(entry.getProperty("numerator", 4)));
+    const auto denominator = static_cast<int>(entry.getProperty("denominator", 4));
+    if (denominator >= 1 && denominator <= 64 && juce::isPowerOfTwo(denominator))
+        pattern.denominator = denominator;
+    const auto bars = static_cast<int>(entry.getProperty("bars", 0));
+    if (bars == 2 || bars == 4 || bars == 8) pattern.bars = bars;
+    pattern.dirty = static_cast<bool>(entry.getProperty("dirty", false));
+
+    const auto data = entry.getProperty("notes");
+    if (const auto* notes = data.getBinaryData())
+    {
+        constexpr size_t bytesPerNote = 32; // Two little-endian doubles and four int32 fields.
+        if (notes->getSize() % bytesPerNote != 0 || notes->getSize() / bytesPerNote > noteLimit)
+            return {};
+        juce::MemoryInputStream stream(*notes, false);
+        pattern.notes.reserve(notes->getSize() / bytesPerNote);
+        while (!stream.isExhausted())
+        {
+            const GroovePattern::Note note { stream.readDouble(), stream.readDouble(), stream.readInt(),
+                                            stream.readInt(), stream.readInt(), stream.readInt() };
+            if (!std::isfinite(note.start) || !std::isfinite(note.end) || note.start < 0
+                || note.end < note.start || note.end > maximumBeat || note.pitch < 0 || note.pitch >= 128
+                || note.velocity < 1 || note.velocity > 127 || note.channel < 1 || note.channel > 16
+                || note.slot < -1 || note.slot >= 128)
+                return {};
+            pattern.notes.push_back(note);
+        }
+    }
+    return pattern;
+}
 }
 
 juce::String GroovePattern::meter() const
@@ -56,11 +145,15 @@ juce::String GroovePattern::meter() const
     return juce::String(numerator) + "/" + juce::String(denominator);
 }
 
-int GroovePattern::setupBars() const
+GroovePattern GroovePattern::emptyForMeter(int projectMeter)
 {
-    if (bars != 0) return bars;
-    const auto count = loopLength() / (numerator * 4.0 / denominator);
-    return count <= 2 ? 2 : count <= 4 ? 4 : 8;
+    GroovePattern empty;
+    empty.bars = defaultBars;
+    empty.numerator = juce::jlimit(1, 99, projectMeter >> 8);
+    const int denominator = projectMeter & 255;
+    if (denominator > 0 && denominator <= 64 && juce::isPowerOfTwo(denominator))
+        empty.denominator = denominator;
+    return empty;
 }
 
 double GroovePattern::loopLength() const
@@ -122,6 +215,7 @@ juce::MidiFile GroovePattern::midi(bool forDrag) const
 
 juce::Result GroovePattern::writeFile(const juce::File& file, bool forDrag) const
 {
+    if (notes.empty()) return juce::Result::fail("Add at least one note before saving a groove.");
     const auto made = file.getParentDirectory().createDirectory();
     if (made.failed()) return made;
     juce::TemporaryFile temporary(file, juce::TemporaryFile::useHiddenFile);
@@ -207,7 +301,7 @@ GrooveSession::GrooveSession()
 {
     directory().getChildFile("Factory").createDirectory();
     held.fill(-1);
-    punchedSlotByPitch.fill(-1);
+    punchedInstruments.fill(false);
 }
 
 std::vector<GroovePattern> GrooveSession::library()
@@ -233,6 +327,22 @@ GroovePattern GrooveSession::current() const
 {
     const std::lock_guard lock(mutex);
     return snapshotLocked();
+}
+
+std::vector<GroovePattern> GrooveSession::presetPatterns() const
+{
+    const std::lock_guard lock(mutex);
+    return patterns;
+}
+
+bool GrooveSession::hasUnsavedWorkingPattern() const
+{
+    const std::lock_guard lock(mutex);
+    if (!pattern.dirty) return false;
+    const auto saved = std::find_if(patterns.begin(), patterns.end(), [this] (const auto& entry)
+    { return entry.id == pattern.id; });
+    return saved == patterns.end()
+        || !writeEmbeddedPattern(snapshotLocked(), "Pattern").isEquivalentTo(writeEmbeddedPattern(*saved, "Pattern"));
 }
 
 GroovePattern GrooveSession::snapshotLocked() const
@@ -267,13 +377,13 @@ void GrooveSession::create(double bpm, int meter)
 
 void GrooveSession::createLocked(double bpm, int meter)
 {
-    pattern = {};
-    pattern.name = nextName(library());
+    pattern = GroovePattern::emptyForMeter(meter);
+    pattern.id = "Preset/" + juce::Uuid().toString();
+    auto entries = library();
+    entries.insert(entries.end(), patterns.begin(), patterns.end());
+    pattern.name = nextName(entries);
     pattern.bpm = juce::roundToInt(juce::jlimit(double(GroovePattern::minimumBpm),
                                                double(GroovePattern::maximumBpm), bpm));
-    pattern.bars = 2;
-    pattern.numerator = juce::jlimit(1, 99, meter >> 8);
-    pattern.denominator = meter & 255;
     pattern.dirty = true;
     switched();
     automaticName = true;
@@ -284,6 +394,7 @@ void GrooveSession::select(GroovePattern selected)
     const std::lock_guard lock(mutex);
     automaticName = false;
     pattern = std::move(selected);
+    rememberPattern(patterns, pattern);
     switched();
 }
 
@@ -316,7 +427,8 @@ juce::Result GrooveSession::save(double projectBpm)
     if (saved.followsProjectBpm)
         saved.bpm = juce::jlimit(double(GroovePattern::minimumBpm), double(GroovePattern::maximumBpm), projectBpm);
     saved.name = name;
-    if (saved.id.isEmpty() || saved.id.startsWith("Factory/")) saved.id = juce::Uuid().toString();
+    if (saved.id.isEmpty() || isPresetPattern(saved.id) || saved.id.startsWith("Factory/"))
+        saved.id = juce::Uuid().toString();
     else
     {
         GroovePattern previous;
@@ -330,38 +442,59 @@ juce::Result GrooveSession::save(double projectBpm)
     const auto file = directory().getChildFile(saved.id + ".mid");
     auto result = saved.writeFile(file, false);
     if (result.failed()) return result;
+    if (isPresetPattern(pattern.id))
+        patterns.erase(std::remove_if(patterns.begin(), patterns.end(), [this] (const auto& entry)
+        { return entry.id == pattern.id; }), patterns.end());
     pattern.id = saved.id;
     pattern.name = saved.name;
     pattern.libraryVersion = saved.libraryVersion;
     pattern.bpm = saved.bpm;
     pattern.dirty = automaticName = false;
+    rememberPattern(patterns, pattern);
     ++changes;
     return juce::Result::ok();
 }
 
-void GrooveSession::writeState(juce::ValueTree& state)
+void GrooveSession::rememberCurrent()
+{
+    const std::lock_guard lock(mutex);
+    if (!pattern.notes.empty()) rememberPattern(patterns, pattern);
+}
+
+void GrooveSession::writeState(juce::ValueTree& state, bool includeWorkingInList)
 {
     const std::lock_guard lock(mutex);
     drainLocked();
-    juce::ValueTree saved("Groove");
-    saved.setProperty("id", pattern.id, nullptr);
-    saved.setProperty("name", pattern.name, nullptr);
-    if (pattern.dirty)
+    const auto working = snapshotLocked();
+    if (working.name.isNotEmpty())
     {
-        juce::MemoryOutputStream bytes;
-        snapshotLocked().midi().writeTo(bytes);
-        saved.setProperty("draft", bytes.getMemoryBlock(), nullptr);
+        auto saved = writeEmbeddedPattern(working, "Groove");
         saved.setProperty("automaticName", automaticName, nullptr);
+        state.appendChild(saved, nullptr);
     }
-    state.appendChild(saved, nullptr);
+
+    juce::ValueTree list("GrooveList");
+    const bool saveWorking = includeWorkingInList && !working.notes.empty() && working.name.isNotEmpty();
+    bool workingInList = false;
+    for (const auto& entry : patterns)
+    {
+        const bool isWorking = saveWorking && entry.id == working.id;
+        list.appendChild(writeEmbeddedPattern(isWorking ? working : entry, "Pattern"), nullptr);
+        workingInList |= isWorking;
+    }
+    if (saveWorking && !workingInList)
+        list.appendChild(writeEmbeddedPattern(working, "Pattern"), nullptr);
+    if (list.getNumChildren() != 0) state.appendChild(list, nullptr);
 }
 
-void GrooveSession::restore(const juce::ValueTree& saved, GroovePlayer& player)
+void GrooveSession::restore(const juce::ValueTree& saved, const juce::ValueTree& list, GroovePlayer& player)
 {
     GroovePattern restored;
     const auto id = saved.getProperty("id").toString();
     const auto draft = saved.getProperty("draft");
-    if (auto* bytes = draft.getBinaryData())
+    if (saved.hasProperty("bpm"))
+        restored = readEmbeddedPattern(saved);
+    else if (auto* bytes = draft.getBinaryData())
     {
         juce::MemoryInputStream stream(*bytes, false);
         if (GroovePattern::read(stream, restored))
@@ -380,21 +513,20 @@ void GrooveSession::restore(const juce::ValueTree& saved, GroovePlayer& player)
         }
         restored.id = id;
     }
+    if (restored.id.isEmpty() && restored.name.isNotEmpty())
+        restored.id = "Preset/" + juce::Uuid().toString();
+
+    std::vector<GroovePattern> restoredPatterns;
+    for (const auto& entry : list)
+        if (entry.hasType("Pattern")) rememberPattern(restoredPatterns, readEmbeddedPattern(entry));
+    if (!saved.hasProperty("bpm")) rememberPattern(restoredPatterns, restored);
     const std::lock_guard lock(mutex);
     player.publish(nullptr);
     view.store(GrooveView::normal);
     pattern = std::move(restored);
+    patterns = std::move(restoredPatterns);
     switched();
     automaticName = pattern.dirty && bool(saved.getProperty("automaticName"));
-}
-
-void GrooveSession::arm(double bpm, int meter)
-{
-    const std::lock_guard lock(mutex);
-    if (view.load() != GrooveView::normal) return;
-    if (pattern.name.isEmpty()) createLocked(bpm, meter);
-    view.store(GrooveView::setup);
-    ++changes;
 }
 
 void GrooveSession::setBpm(int bpm, int projectMeter)
@@ -423,12 +555,14 @@ void GrooveSession::syncBpmToProject()
     ++changes;
 }
 
-void GrooveSession::setTiming(int bars, int numerator, int denominator)
+void GrooveSession::setTiming(int bars, int numerator, int denominator, double projectBpm)
 {
     if ((bars != 2 && bars != 4 && bars != 8) || numerator < 1 || numerator > 99
         || denominator < 1 || denominator > 64 || !juce::isPowerOfTwo(denominator)) return;
     const std::lock_guard lock(mutex);
-    if (view.load() != GrooveView::setup) return;
+    if (view.load() != GrooveView::normal || !pattern.canConfigureTiming()) return;
+    if (pattern.isUnselected()) createLocked(projectBpm, (numerator << 8) | denominator);
+    if (pattern.bars == bars && pattern.numerator == numerator && pattern.denominator == denominator) return;
     pattern.bars = bars;
     pattern.numerator = numerator;
     pattern.denominator = denominator;
@@ -436,12 +570,15 @@ void GrooveSession::setTiming(int bars, int numerator, int denominator)
     ++changes;
 }
 
-void GrooveSession::startRecording(GroovePlayer& player, const std::array<int, 128>& slots)
+void GrooveSession::startRecording(GroovePlayer& player, double projectBpm, int projectMeter,
+                                   const std::array<int, 128>& slots)
 {
     const std::lock_guard lock(mutex);
-    if (view.load() != GrooveView::setup) return;
-    pattern.bars = pattern.setupBars();
-    pattern.numerator = juce::jlimit(1, 99, pattern.numerator);
+    if (view.load() != GrooveView::normal) return;
+    if (pattern.name.isEmpty()) createLocked(projectBpm, projectMeter);
+    // Keep the existing loop length when punching into a legacy MIDI groove.
+    if (pattern.bars == 0)
+        pattern.length = pattern.loopLength();
     pattern.dirty = true;
     for (auto& note : pattern.notes) note.recorded = false;
     slotForPitch = slots;
@@ -451,7 +588,7 @@ void GrooveSession::startRecording(GroovePlayer& player, const std::array<int, 1
     consumedPass = 0;
     const auto epoch = ++selection;
     takeBeat.store(-pattern.numerator * 4.0 / pattern.denominator);
-    recordingRequest = player.publish(&pattern, 0, epoch);
+    recordingRequest = player.publish(&pattern, 0, epoch, 0, &slotForPitch);
     publishedRevision = ++changes;
     view.store(GrooveView::recording);
 }
@@ -484,13 +621,8 @@ void GrooveSession::refreshRecording(GroovePlayer& player)
     }
     if (publishedRevision == changes.load()) return;
     auto snapshot = snapshotLocked();
-    player.publish(&snapshot, recordingRequest, selection.load(), consumedSerial);
+    player.publish(&snapshot, recordingRequest, selection.load(), consumedSerial, &slotForPitch);
     publishedRevision = changes.load();
-}
-
-int GrooveSession::instrument(const GroovePattern::Note& n) const
-{
-    return n.slot >= 0 ? n.slot : slotForPitch[size_t(n.pitch)];
 }
 
 GrooveSession::UndoPart& GrooveSession::rememberPart(int slot)
@@ -503,7 +635,7 @@ GrooveSession::UndoPart& GrooveSession::rememberPart(int slot)
     {
         UndoPart before {slot, 0, {}};
         for (const auto& n : pattern.notes)
-            if (instrument(n) == slot) before.notes.push_back(n);
+            if (n.instrumentSlot(slotForPitch) == slot) before.notes.push_back(n);
         before.currentNotes = before.notes.size();
         undoParts.push_back(std::move(before));
     }
@@ -525,15 +657,14 @@ void GrooveSession::revert()
     for (size_t i = 0; i < pattern.notes.size(); ++i)
     {
         const auto n = pattern.notes[i];
-        const bool remove = instrument(n) == part.slot;
+        const bool remove = n.instrumentSlot(slotForPitch) == part.slot;
         auto& index = held[size_t((n.channel - 1) * 128 + n.pitch)];
         if (index == int(i)) index = remove ? -1 : int(out);
         if (!remove) pattern.notes[out++] = n;
     }
     pattern.notes.resize(out);
     pattern.notes.insert(pattern.notes.end(), part.notes.begin(), part.notes.end());
-    for (auto& slot : punchedSlotByPitch)
-        if (slot == part.slot) slot = -1;
+    punchedInstruments[size_t(part.slot)] = false;
     pattern.dirty = true;
     ++changes;
 }
@@ -604,7 +735,7 @@ void GrooveSession::consume(const Event& e)
                 index = -1;
                 ++changes;
             }
-        punchedSlotByPitch.fill(-1);
+        punchedInstruments.fill(false);
         firstUndoInPass = undoParts.size();
         consumedPass = e.pass;
     }
@@ -631,29 +762,30 @@ void GrooveSession::consume(const Event& e)
         if (e.velocity > 0 && e.slot >= 0 && e.slot < 128)
         {
             auto& previous = rememberPart(e.slot);
-            auto& punchedSlot = punchedSlotByPitch[size_t(e.pitch)];
-            if (punchedSlot != e.slot)
+            auto& punched = punchedInstruments[size_t(e.slot)];
+            if (!punched)
             {
-                punchedSlot = e.slot;
-                // MIDI tracks without pad metadata are identified by physical pitch.
+                punched = true;
+                const double loopEnd = pattern.loopLength();
                 auto& notes = pattern.notes;
                 size_t out = 0;
                 for (size_t i = 0; i < notes.size(); ++i)
                 {
                     auto n = notes[i];
-                    const bool sameNote = n.pitch == e.pitch && instrument(n) == e.slot && n.start < pattern.loopLength();
+                    const bool sameInstrument = n.instrumentSlot(slotForPitch) == e.slot && n.start < loopEnd;
                     auto& index = held[size_t((n.channel - 1) * 128 + n.pitch)];
-                    if (sameNote && n.start >= e.beat)
+                    if (sameInstrument && n.start >= e.beat)
                     {
                         if (index == int(i)) index = -1;
                         --previous.currentNotes;
                         changed = true;
                         continue;
                     }
-                    if (sameNote)
+                    if (sameInstrument && n.end > e.beat)
                     {
-                        n.end = juce::jmin(n.end, e.beat);
+                        n.end = e.beat;
                         if (index == int(i)) index = -1;
+                        changed = true;
                     }
                     if (index == int(i)) index = int(out);
                     notes[out++] = n;

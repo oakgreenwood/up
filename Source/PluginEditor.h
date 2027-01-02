@@ -72,6 +72,7 @@ public:
     void filesDropped(const juce::StringArray&, int, int) override;
     void visibilityChanged() override;
     void resized() override;
+    bool keyStateChanged(bool isKeyDown) override;
     bool keyPressed(const juce::KeyPress& key) override;
     void mouseDown(const juce::MouseEvent& event) override;
     // juce::Slider bitDepthSlider;
@@ -180,6 +181,9 @@ private:
         float lastGestureValue = 0.0f;
     };
 
+    void configureSampleTab(juce::TextButton&);
+    static void configureKnobLabel(juce::Label&, const juce::String&);
+
     void bindSliderToParameter(juce::Slider& slider,
                                const juce::String& parameterId,
                                std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>& attachment,
@@ -192,6 +196,12 @@ private:
     void refreshApplyToAllButton();
     void setSampleEffectsModalVisible(bool shouldBeVisible);
     void updateSampleEditorTabVisibility();
+    void setupLivePlayControls();
+    void tearDownLivePlay();
+    void handleTrackMidiToggle();
+    void showInputRoutingGuide();
+    void paintTouchpadPitchZone(juce::Graphics&);
+    void pollRecordedMidiInsertion();
     void updateShakeMode(bool pollMidi = false);
     void resetShakeMidiInputCheck() noexcept;
     void watchShakeMidiInput(int note);
@@ -204,10 +214,13 @@ private:
     void startRecordedMidiDrag();
     void insertRecordedMidi();
     void openNoiseFileChooser();
+    void paintNoiseDropOverlay(juce::Graphics&);
     void parameterValueChanged(int parameterIndex, float newValue) override;
     void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override;
     float getParameterDefaultValue(const juce::String& parameterId) const;
     void timerCallback(int timerId) override;
+    static constexpr int shakeFallbackTimerId = 2;
+    void handleShakeFallbackTimer();
     void scheduleShakeFallback(double nowMs);
     bool hasPreviousShakeDownStarted() const noexcept;
     bool acceptShakeHit(const ShakeGesture::Hit&);
@@ -301,43 +314,10 @@ private:
     struct ShakeMouseListener final : juce::MouseListener
     {
         explicit ShakeMouseListener(PluginEditorContent& editor) : owner(editor) {}
-        void mouseMove(const juce::MouseEvent& event) override { owner.handleShakeMouseMove(event); }
-        void mouseDown(const juce::MouseEvent& event) override
-        {
-            if (event.eventComponent == &owner.onboardingModal)
-                return;
-            owner.shakeGesture.rebase();
-            if (owner.livePlayGroup < 0 || owner.livePlaySurface == nullptr)
-                return;
-            const auto position = event.getEventRelativeTo(&owner).position;
-            if (owner.isOverLooseControl(position))
-                return;
-            if (owner.livePlaySurface->getBounds().toFloat().contains(position)
-                && event.mods.isLeftButtonDown()
-                && !owner.trackMidiButton.getBounds().toFloat().contains(position)
-                && !owner.isInputControlOpen()
-                && (!owner.inputControlButton.isVisible()
-                    || !owner.inputControlButton.getBounds().toFloat().contains(position)))
-            {
-                if (owner.isTouchpadPlayOpen())
-                {
-                    owner.handleTouchpadHit(100, std::nullopt, juce::Time::getMillisecondCounterHiRes());
-                    return;
-                }
-                owner.shakeButton.setToggleState(!owner.shakeButton.getToggleState(),
-                                                 juce::dontSendNotification);
-                owner.updateShakeMode();
-            }
-        }
-        void mouseDrag(const juce::MouseEvent&) override { owner.shakeGesture.rebase(); }
-        void mouseExit(const juce::MouseEvent& event) override
-        {
-            const auto position = event.getEventRelativeTo(&owner).position;
-            if (!owner.getLocalBounds().toFloat().contains(position)
-                || (owner.livePlayGroup >= 0 && owner.livePlaySurface != nullptr
-                    && !owner.livePlaySurface->getBounds().toFloat().contains(position)))
-                owner.shakeGesture.rebase();
-        }
+        void mouseMove(const juce::MouseEvent& event) override;
+        void mouseDown(const juce::MouseEvent& event) override;
+        void mouseDrag(const juce::MouseEvent&) override;
+        void mouseExit(const juce::MouseEvent& event) override;
         PluginEditorContent& owner;
     } shakeMouseListener { *this };
     ShakeGesture shakeGesture;
@@ -355,27 +335,53 @@ private:
     bool shakeMidiInputMonitoring = false;
     bool shakeMidiInputWarningShown = false;
     GrooveHeader grooveHeader;
+    void setupPresets();
+    void refreshPresetHeader();
+    void requestPresetSwitch(const juce::String& name);
+    void loadPreset(const juce::String& name);
+    void promptForPresetName(std::optional<juce::String> switchTo = std::nullopt);
+    uint64_t displayedPresetRevision = 0;
+    class UnsavedChangesPrompt;
+    std::unique_ptr<UnsavedChangesPrompt> unsavedChangesPrompt;
+    bool isUnsavedChangesPromptOpen() const;
+    void showUnsavedChangesPrompt(const juce::String& title, const juce::String& message,
+                                  std::function<void(bool save)> onDecision);
+    std::unique_ptr<juce::AlertWindow> presetNamePrompt;
     GroovePanel groovePanel;
     GrooveBrowser grooveBrowser;
     bool grooveBrowserOpen = false;
     bool grooveFollowsProjectBpm = true;
+    bool grooveStopKeyHeld = false;
+    void setupGrooves();
+    void handleGrooveRecord();
+    void toggleGrooveBrowser();
+    void confirmUnsavedGroove(bool openingBrowser, std::function<void()> proceed);
+    bool saveGroove();
+    void dragGrooveMidi(juce::Component&);
+    void pollGroove();
     void refreshGroove();
     void updateGrooveClock();
-    int grooveNumerator = 4, grooveDenominator = 4, grooveBars = 2;
+    int grooveNumerator = 4, grooveDenominator = 4;
+    double grooveLoopLength = 4.0;
     void refreshGrooveLibrary();
     void stopGroove();
+    void stopGrooveTransport();
     void toggleGroove(const GroovePattern&, bool current);
     std::vector<GroovePattern> libraryGrooves;
     juce::String auditionedGroove;
     bool auditioningCurrent = false;
     uint64_t auditionRequest = 0;
     uint64_t displayedGrooveRevision = 0;
+    int displayedEmptyGrooveMeter = 0;
     SampleGroupSelector sampleGrid;
     SampleReplacementPicker sampleReplacementPicker;
     std::vector<PercussionSampleLibrary::MappedSampleGroup> mappedSampleGroups;
     uint32_t displayedSampleMapRevision = 0;
     int sampleReplacementSlot = -1;
     int sampleEffectsGroup = -1;
+    void setupSampleGrid();
+    void confirmSampleReplacement(int source);
+    void openSampleEffectsForGroup(int group);
     void setSampleReplacementSlot(int slot);
     void refreshSampleMidiMap();
     void refreshSamplePickerActivity();
@@ -435,6 +441,8 @@ private:
     void paint(juce::Graphics&) override;
     void setScaleFactor(float) override;
     void visibilityChanged() override;
+    bool keyPressed(const juce::KeyPress&) override;
+    bool keyStateChanged(bool isKeyDown) override;
     void mouseDown(const juce::MouseEvent&) override;
     void setZoomPercent(int);
 

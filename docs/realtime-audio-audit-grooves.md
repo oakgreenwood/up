@@ -15,7 +15,7 @@ Realtime audio audit: FAIL
   input, local hits and grid auditions enqueue fixed-size records. Slot lookup
   uses the existing 128-entry audio map. MIDI-file operations, searches, stream
   flushes, tempo/meter text and host dirty notifications run outside render.
-- START publishes a timeline with a one-bar negative starting beat and a
+- REC publishes a timeline with a one-bar negative starting beat and a
   positive fixed length. Empty recording timelines advance through count-in
   and wraps. Empty auditions stay stopped. Capture tests the exact input
   frame against beat zero and computes the pass from absolute beat time.
@@ -27,14 +27,26 @@ Realtime audio audit: FAIL
   path. MIDI note construction uses JUCE short-message storage.
 - Block start or wrap makes at most one atomic compare/exchange per adoption
   attempt. A phase-preserving refresh between held notes uses a binary search
-  over at most 65,536 prepared events. Muting a punched pitch and checking
-  sounding pitches use fixed arrays. Input capture checks the selection
-  epoch when draining and tags edits with the producer sequence.
+  over at most 65,536 prepared events. The writer resolves note pitches to
+  instrument slots before publishing. A punch updates one fixed slot entry
+  and scans at most 128 held pitch flags. Only matching groove gates issue
+  short note-offs through the existing sampler release path. The audio side
+  allocates no storage for this scan. On a same-frame tie inside a pass,
+  live input can suppress a scheduled note-on. Loop wraps and note-offs keep
+  priority. Capture checks the selection epoch when draining and tags edits
+  with the producer sequence.
 - Preview uses the sampler's audition identity and channel 15. Stop scans the
   eight prepared voices. JUCE stopVoice calls the existing voice stop, which
   clears the current note and releases its warp-cache lease. The sampler
   retains registered sounds and the prewarmer owns cache reclamation. JUCE's
   synth lock and voice-steal scratch remain on the existing playback path.
+- Live Play can run beside the existing timeline. The editor routes Space to
+  the same stop methods as its transport controls. The stop command goes
+  through the existing non-render timeline writer and ring drain. Editor
+  hide, hidden-editor polling and destruction use the same stop path. They
+  finalize held gates in the working pattern before invalidating the take
+  epoch. Render adopts the stop at a block boundary, releases the audition
+  voices and resets the metronome.
 - Bypass/release stop the active timeline and its groove voices. Audition
   events are excluded from both the input recorder and host output.
 
@@ -54,6 +66,17 @@ output handoff is required for a callback-wide allocation guarantee.
 
 ## Cross-thread ownership
 
+- During audition, the audio callback publishes the normalized loop phase and
+  request ID together in a lock-free 64-bit scalar after each positive-length
+  block. The editor polls that scalar and paints the matching preview. This
+  handoff adds no container growth, object reclamation or render-thread UI calls.
+
+- The editor starts recording directly through the existing non-render writer.
+  Timing edits are guarded by the session mutex and allowed only for a stopped,
+  empty pattern. REC publishes the selected meter and positive
+  loop length with the complete timeline. Legacy groove length is pinned before
+  publication so punches cannot shorten it during a take. The first-note UI
+  transition reads the drained working pattern on the message thread.
 - The processor owns the fixed 16,384-entry capture ring. Audio writes event
   data before publishing its write index. A mutex serializes non-render
   consumers. They acquire the published prefix and release the read index
@@ -62,7 +85,7 @@ output handoff is required for a callback-wide allocation guarantee.
   Only non-render consumers compact note vectors or rebuild files.
 - Audio owns the beat accumulator, cursor, punch serials and sounding-pitch
   mask. A lock-free double publishes position to the editor and gate-length
-  snapshots. START initializes the displayed count-in. The host meter is
+  snapshots. REC initializes the displayed count-in. The host meter is
   retained on audio and published to setup via an atomic integer.
 - The processor owns the working pattern, held indices, slot map and per-pad
   undo snapshots. The editor, processor timer and host state functions access
@@ -96,3 +119,23 @@ Visual tick and cursor updates are limited by the host UI refresh rate.
 
 The shared warp fallback and Live Play MIDI output allocation remain blockers
 to a callback-wide realtime pass.
+
+## Empty-card timing follow-up
+
+Realtime audio audit: PASS for the empty-card timing handoff.
+
+- Audited entry points include `processBlock` timeline adoption and recording
+  clock updates, and `processBlockBypassed` timeline reset.
+- The editor reads the existing atomic host meter to display setup. An edit
+  writes the working draft under the non-render session mutex. REC copies the
+  validated meter and positive loop length into the existing timeline slots.
+  The same 2, 4 or 8 bars and power-of-two denominator bounds apply.
+- The writer owns timeline storage and publishes the slot index atomically.
+  Audio adopts the slot without taking the session mutex or releasing storage.
+  Zero-frame blocks skip capture, click generation and clock advancement.
+- Static source review and whitespace check completed. Xcode could not write
+  its cache in the sandbox. The elevated build was declined.
+- The callback-wide blockers above are outside the timing handoff. Interactive
+  host verification remains open.
+
+No new realtime allocation, wait or ownership change was found in the timing path.

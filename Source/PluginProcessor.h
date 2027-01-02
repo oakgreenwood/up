@@ -82,6 +82,14 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
+    // Preset files and snapshots are used only by the editor and host state callbacks.
+    static juce::StringArray getPresetNames();
+    juce::String getPresetName() const;
+    uint64_t getPresetRevision() const noexcept { return presetRevision.load(std::memory_order_acquire); }
+    bool hasUnsavedPresetChanges();
+    juce::Result savePreset(const juce::String& name, bool saveAs);
+    juce::Result loadPreset(const juce::String& name);
+
     const std::vector<PercussionSampleLibrary::SampleGroupInfo>& getSampleGroups() const noexcept;
     const std::vector<PercussionSampleLibrary::NumberedSample>& getNumberedSamples() const noexcept { return numberedSamples; }
     std::vector<PercussionSampleLibrary::MappedSampleGroup> getMappedSampleGroups() const;
@@ -229,6 +237,16 @@ private:
     bool applySampleAssignments(const SampleAssignments&);
     void writeSampleAssignments(juce::ValueTree&) const;
     void restoreSampleAssignments(const juce::ValueTree&);
+    juce::ValueTree createPluginState(bool includeWorkingGrooveInList = false,
+                                      const juce::ValueTree* restoredImports = nullptr);
+    void restorePluginState(juce::ValueTree);
+    uint64_t presetStateFingerprint(juce::ValueTree) const;
+
+    mutable std::recursive_mutex stateMutex;
+    juce::ValueTree initPresetState;
+    juce::String presetName, presetFileRevision;
+    uint64_t initPresetFingerprint = 0, savedPresetFingerprint = 0;
+    std::atomic<uint64_t> presetRevision { 0 };
 
     //==============================================================================
     std::atomic<bool> warpEnabledAtomic { true };

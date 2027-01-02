@@ -8,23 +8,36 @@
 #include <vector>
 
 class GroovePlayer;
-enum class GrooveView { normal, setup, recording };
+enum class GrooveView { normal, recording };
 
 struct GroovePattern
 {
     static constexpr int minimumBpm = 20;
     static constexpr int maximumBpm = 999;
+    static constexpr int defaultBars = 4;
 
-    struct Note { double start, end; int pitch, velocity, channel, slot; bool recorded = false; };
+    struct Note
+    {
+        double start, end;
+        int pitch, velocity, channel, slot;
+        bool recorded = false;
+
+        int instrumentSlot(const std::array<int, 128>& slotForPitch) const noexcept
+        {
+            return slot >= 0 ? slot : slotForPitch[size_t(pitch)];
+        }
+    };
     juce::String id, name, libraryVersion;
     double bpm = 120.0, length = 0.0;
     bool followsProjectBpm = true;
     int numerator = 4, denominator = 4;
     int bars = 0; // Zero preserves the inferred length of older MIDI grooves.
-    int setupBars() const;
     bool dirty = false;
     std::vector<Note> notes;
 
+    bool canConfigureTiming() const { return notes.empty(); }
+    bool isUnselected() const { return name.isEmpty() && notes.empty(); }
+    static GroovePattern emptyForMeter(int projectMeter);
     juce::String meter() const;
     double loopLength() const;
     juce::MidiFile midi(bool forDrag = false) const;
@@ -38,22 +51,24 @@ public:
     GrooveSession();
     static juce::File directory();
     static std::vector<GroovePattern> library();
+    std::vector<GroovePattern> presetPatterns() const;
     GroovePattern current() const;
+    bool hasUnsavedWorkingPattern() const;
     uint64_t revision() const { return changes.load(); }
     void create(double bpm, int meter);
     void select(GroovePattern);
     void rename(const juce::String&);
     juce::Result save(double projectBpm);
-    void writeState(juce::ValueTree&);
-    void restore(const juce::ValueTree&, GroovePlayer&);
+    void rememberCurrent();
+    void writeState(juce::ValueTree&, bool includeWorkingInList);
+    void restore(const juce::ValueTree&, const juce::ValueTree& list, GroovePlayer&);
     bool drain();
 
     GrooveView mode() const noexcept { return view.load(); }
-    void arm(double bpm, int meter);
     void setBpm(int bpm, int projectMeter);
     void syncBpmToProject();
-    void setTiming(int bars, int numerator, int denominator);
-    void startRecording(GroovePlayer&, const std::array<int, 128>& slots);
+    void setTiming(int bars, int numerator, int denominator, double projectBpm);
+    void startRecording(GroovePlayer&, double projectBpm, int projectMeter, const std::array<int, 128>& slots);
     void stopRecording(GroovePlayer&);
     void refreshRecording(GroovePlayer&);
     void revert();
@@ -97,14 +112,14 @@ private:
     };
     std::vector<UndoPart> undoParts;
     size_t firstUndoInPass = 0;
-    int instrument(const GroovePattern::Note&) const;
     UndoPart& rememberPart(int slot);
     uint64_t captureSerial = 0, consumedSerial = 0;
     Event gap {};
     mutable std::mutex mutex;
     GroovePattern pattern;
+    std::vector<GroovePattern> patterns;
     uint64_t consumedPass = 0;
-    std::array<int, 128> punchedSlotByPitch {};
+    std::array<bool, 128> punchedInstruments {};
     std::array<int, 2048> held {};
     std::array<double, 2048> heldSince {};
     bool automaticName = false;

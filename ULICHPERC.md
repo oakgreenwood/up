@@ -33,8 +33,19 @@ when behavior changes.
   realtime cache for per-MIDI-note sample-specific playback values.
 - `Source/Midi/MidiNoteActivityState.cpp`: fixed-size, lock-free handoff for
   per-MIDI-note UI activity velocities and last-played sample memory.
-- `Source/PluginProcessor.*` incoming note-on generations and `PluginEditor.*`
-  pending note checks: SHAKE return-input timeout and settings alert.
+- `Source/PluginEditor.*`: editor composition, layout, zoom and sample-editing
+  controls. Feature-specific `PluginEditorContent` methods live under
+  `Source/UI/Editor/`.
+- `Source/UI/Editor/EditorGrooves.cpp`: editor-side groove setup, recording and
+  audition controls, library browser and MIDI drag export.
+- `Source/UI/Editor/EditorPresets.cpp` and `Source/Parameters/PluginPresets.cpp`:
+  header preset navigation, save prompts and user preset files.
+- `Source/UI/Editor/EditorLivePlay.cpp`: gesture handling, touchpad hits, MIDI
+  routing, microphone MIDI worker, return-input warnings and take export.
+  `Source/PluginProcessor.*` publishes the incoming note-on generations used by
+  the return-input checks.
+- `Source/UI/Editor/EditorNoiseImport.cpp`: native upload picker, editor-wide
+  file drops and noise drop overlay.
 - `Source/Midi/ShakeMidiState.h`: bounded Live Play hit queue, generated note
   scheduling and MIDI output for VST3/AU.
 - `Source/Playback/InputTrigger.h`: peak detection and velocity mapping for
@@ -98,8 +109,7 @@ when behavior changes.
   loading, weighted variation selection, and mixing for groove recording.
 - `Source/UI/NoisePanel.cpp`: noise control layout, parameter attachments and
   source-menu refresh. `Source/UI/NoiseWaveformEditor.cpp` owns the waveform
-  display and noise trim gestures. `Source/PluginEditor.cpp` handles the native
-  upload picker, editor-wide file drops and drag overlay.
+  display and noise trim gestures.
 - `Source/UI/NumericValueInput.cpp`: reusable editable slider value fields,
   including display formatting, text validation and edit/drag gestures.
 - `Source/Effects/NoiseSidechain.h`: fixed-capacity hit capture, attack/release

@@ -11,6 +11,9 @@ class GrooveHeader final : public juce::Component
 public:
     GrooveHeader();
     void setBpm(double bpm);
+    void setPresetName(const juce::String&);
+    void showPresetMenu(const juce::StringArray& names, const juce::String& current,
+                        std::function<void(int)> selected);
     void update(GrooveView, double tick, uint32_t clickGeneration);
     void paint(juce::Graphics&) override;
     void paintOverChildren(juce::Graphics&) override;
@@ -18,11 +21,16 @@ public:
     std::function<void()> onRecord;
     std::function<void(int)> onBpmChange;
     std::function<void()> onBpmSync;
+    std::function<void()> onPresetMenu;
+    std::function<void(int)> onPresetStep;
 private:
     juce::DrawableButton record { "REC", juce::DrawableButton::ImageRaw };
+    juce::DrawableButton presetName { "Init preset", juce::DrawableButton::ImageRaw };
+    juce::DrawableButton previous { "Previous preset", juce::DrawableButton::ImageRaw };
+    juce::DrawableButton next { "Next preset", juce::DrawableButton::ImageRaw };
     juce::Slider bpm;
     NumericValueInput bpmInput {bpm, "Groove BPM", NumericValueInput::Validation::tempo, " bpm"};
-    std::unique_ptr<juce::Drawable> woodpeckerBack, woodpeckerHit, ring, dice, settings, previous, next;
+    std::unique_ptr<juce::Drawable> woodpeckerBack, woodpeckerHit, ring, dice, settings;
     juce::Rectangle<int> woodpeckerBounds;
     GrooveView mode = GrooveView::normal;
     double tickPhase = 0;
@@ -48,7 +56,8 @@ class GroovePanel final : public juce::Component
 {
 public:
     GroovePanel();
-    void display(const GroovePattern&, const std::vector<PercussionSampleLibrary::MappedSampleGroup>&);
+    void display(const GroovePattern&, const std::vector<PercussionSampleLibrary::MappedSampleGroup>&,
+                 int projectMeter);
     void paint(juce::Graphics&) override;
     void resized() override;
 
@@ -72,8 +81,8 @@ private:
     };
 
     GrooveView mode = GrooveView::normal;
-    bool playing = false, dirty = false;
-    int barCount = 2;
+    bool playing = false, dirty = false, showTiming = false;
+    int barCount = GroovePattern::defaultBars;
     double position = -1;
     juce::Slider numerator, denominatorPower;
     NumericValueInput topNumber {numerator, "Time signature numerator", NumericValueInput::Validation::meterNumber};
@@ -107,7 +116,8 @@ public:
     void setRows(std::vector<Row>, juce::String active);
     void paint(juce::Graphics&) override;
     void resized() override;
-    void setPlaying(const juce::String& id) { playingId = id; list.repaint(); }
+    void setPosition(double);
+    void setPlaying(const juce::String& id) { playingId = id; position = -1; list.repaint(); }
     std::function<void()> onClose;
     std::function<void(const juce::String&)> onSelect, onPlay;
 
@@ -120,6 +130,7 @@ private:
 
     std::vector<Row> rows;
     std::vector<size_t> visible;
+    double position = -1;
     juce::String activeId, playingId;
     juce::Slider bpm { juce::Slider::TwoValueHorizontal, juce::Slider::NoTextBox };
     juce::Slider beat { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };

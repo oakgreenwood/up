@@ -26,21 +26,89 @@ namespace
 {
 const juce::Colour recordColour(0xffca7a7a);
 
+void drawPlaybackPosition(juce::Graphics& g, juce::Rectangle<float> bounds, double position)
+{
+    if (position < 0 || bounds.isEmpty()) return;
+    const float x = bounds.getX() + float(position) * (bounds.getWidth() - 1);
+    g.setColour(juce::Colour(0xff737171));
+    g.fillRect(x, bounds.getY() + 1, 1.0f, bounds.getHeight() - 2);
+}
+
 void drawIcon(juce::Graphics& g, const juce::Drawable* drawable, juce::Rectangle<int> bounds)
 {
     if (drawable != nullptr)
         drawable->drawWithin(g, bounds.toFloat(), juce::RectanglePlacement::centred, 1.0f);
 }
+
+class PresetMenuLookAndFeel final : public juce::LookAndFeel_V4
+{
+public:
+    explicit PresetMenuLookAndFeel(juce::String lastName) : lastPresetName(std::move(lastName)) {}
+
+    void drawPopupMenuBackground(juce::Graphics& g, int width, int height) override
+    {
+        g.fillAll(juce::Colour(0xffa5a4a4));
+        g.setColour(juce::Colours::black);
+        g.drawRect(0, 0, width, height);
+    }
+
+    int getPopupMenuBorderSize() override { return 1; }
+
+    void getIdealPopupMenuItemSize(const juce::String& title, bool separator, int,
+                                   int& width, int& height) override
+    {
+        width = 179;
+        height = separator ? 1 : (title == "Save as..." || title == "Init preset" ? 25 : 21 + bottomPadding(title));
+    }
+
+    void drawPopupMenuItemWithOptions(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                      bool highlighted, const juce::PopupMenu::Item& item,
+                                      const juce::PopupMenu::Options&) override
+    {
+        if (item.isSeparator)
+        {
+            if (divider != nullptr) divider->drawAt(g, -1.0f, 0.0f, 1.0f);
+            return;
+        }
+        const auto row = area.withTrimmedBottom(bottomPadding(item.text));
+        if (highlighted)
+        {
+            g.setColour(juce::Colour(0xffb7b6b6));
+            g.fillRect(row);
+        }
+        g.setColour(highlighted || item.isTicked || item.itemID <= 2
+            ? juce::Colours::black : juce::Colour(0xff5e5e5e));
+        g.setFont(juce::FontOptions("Inter", "Semi Bold", 11.0f).withPointHeight(11.0f));
+        g.drawText(item.text, row.reduced(8, 0), juce::Justification::centredLeft, true);
+    }
+
+private:
+    int bottomPadding(const juce::String& title) const { return title == lastPresetName ? 3 : 0; }
+
+    const juce::String lastPresetName;
+    std::unique_ptr<juce::Drawable> divider = icon("presetDivider_svg");
+};
 }
 
 GrooveHeader::GrooveHeader()
     : woodpeckerBack(icon("WoodpeckerBackv3_png")), woodpeckerHit(icon("WoodpeckerHitv3_png")),
       ring(icon("recordRing_svg")), dice(icon("headerDice_png")),
-      settings(icon("headerSettings_svg")), previous(icon("presetPrev_svg")), next(icon("presetNext_svg"))
+      settings(icon("headerSettings_svg"))
 {
     record.setColour(juce::DrawableButton::backgroundColourId, juce::Colours::transparentBlack);
     addAndMakeVisible(record);
     record.onClick = [this] { if (onRecord) onRecord(); };
+    for (auto* button : {&presetName, &previous, &next})
+    {
+        button->setColour(juce::DrawableButton::backgroundColourId, juce::Colours::transparentBlack);
+        addAndMakeVisible(*button);
+    }
+    setIcon(previous, "presetPrev_svg");
+    setIcon(next, "presetNext_svg");
+    presetName.onClick = [this] { if (onPresetMenu) onPresetMenu(); };
+    previous.onClick = [this] { if (onPresetStep) onPresetStep(-1); };
+    next.onClick = [this] { if (onPresetStep) onPresetStep(1); };
+    setPresetName({});
     bpm.setRange(GroovePattern::minimumBpm, GroovePattern::maximumBpm, 1);
     bpm.setMouseDragSensitivity(GroovePattern::maximumBpm - GroovePattern::minimumBpm);
     bpm.setTextValueSuffix(" bpm");
@@ -56,6 +124,36 @@ GrooveHeader::GrooveHeader()
     bpmInput.setBorderSize({});
     addAndMakeVisible(bpmInput);
     setBpm(120.0);
+}
+
+void GrooveHeader::setPresetName(const juce::String& name)
+{
+    const auto title = name.isEmpty() ? juce::String("Init preset") : name;
+    presetName.setButtonText(title);
+    presetName.setTooltip(title);
+    repaint(presetName.getBounds());
+}
+
+void GrooveHeader::showPresetMenu(const juce::StringArray& names, const juce::String& current,
+                                  std::function<void(int)> selected)
+{
+    auto theme = std::make_shared<PresetMenuLookAndFeel>(names[names.size() - 1]);
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(theme.get());
+    menu.addItem(1, "Save as...");
+    menu.addSeparator();
+    menu.addItem(2, "Init preset", true, current.isEmpty());
+    if (!names.isEmpty()) menu.addSeparator();
+    for (int i = 0; i < names.size(); ++i)
+        menu.addItem(i + 3, names[i], true, names[i] == current);
+    const auto options = juce::PopupMenu::Options().withTargetComponent(presetName)
+        .withTargetScreenArea(localAreaToGlobal(presetName.getBounds().withWidth(181)))
+        .withParentComponent(getParentComponent()).withMinimumWidth(181).withMaximumNumColumns(1)
+        .withPreferredPopupDirection(juce::PopupMenu::Options::PopupDirection::downwards);
+    menu.showMenuAsync(options, [theme, callback = std::move(selected)] (int result)
+    {
+        if (result != 0) callback(result);
+    });
 }
 
 void GrooveHeader::setBpm(double value)
@@ -78,7 +176,7 @@ void GrooveHeader::update(GrooveView view, double tick, uint32_t clickGeneration
     lastClickGeneration = clickGeneration;
     showingHit = nowMs < hitUntilMs;
     bpmInput.setEnabled(!recording);
-    const juce::String title = mode == GrooveView::normal ? "REC" : mode == GrooveView::setup ? "START" : "STOP";
+    const juce::String title = recording ? "STOP" : "REC";
     if (record.getButtonText() != title) record.setButtonText(title);
     if (changed || recording) repaint();
 }
@@ -91,6 +189,10 @@ void GrooveHeader::resized()
     const int groupX = record.getX() - recordGap - groupWidth;
     woodpeckerBounds = {groupX, 0, 42, 42};
     bpmInput.setBounds(groupX + 31, 1, 75, 28);
+    const int presetX = proportionOfWidth(489.0f / 831);
+    presetName.setBounds(presetX, 1, 147, 28);
+    previous.setBounds(presetX + 146, 1, 18, 28);
+    next.setBounds(presetX + 163, 1, 18, 28);
 }
 
 void GrooveHeader::paint(juce::Graphics& g)
@@ -107,20 +209,17 @@ void GrooveHeader::paint(juce::Graphics& g)
     const juce::Rectangle<int> circle(recordX, 5, 20, 20);
     drawIcon(g, ring.get(), circle);
     g.setColour(recordColour);
-    if (mode != GrooveView::normal)
+    if (mode == GrooveView::recording)
     {
-        const float inset = mode == GrooveView::recording
-            ? float(1.5 - 1.5 * std::cos(juce::MathConstants<double>::twoPi * tickPhase)) : 0.0f;
+        const float inset = float(1.5 - 1.5 * std::cos(juce::MathConstants<double>::twoPi * tickPhase));
         g.fillEllipse(circle.toFloat().reduced(inset));
     }
     g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
     g.drawText(record.getButtonText(), recordX + 25, 4, 55, 22, juce::Justification::centredLeft);
-    const int presetX = proportionOfWidth(489.0f / 831);
     g.setColour(juce::Colours::black);
-    g.drawRect(presetX, 1, 147, 28);
-    g.drawText("Istanbul sounds", presetX + 10, 1, 134, 28, juce::Justification::centredLeft);
-    drawIcon(g, previous.get(), {presetX + 146, 1, 18, 28});
-    drawIcon(g, next.get(), {presetX + 163, 1, 18, 28});
+    g.drawRect(presetName.getBounds());
+    g.drawText(presetName.getButtonText(), presetName.getBounds().reduced(10, 0),
+               juce::Justification::centredLeft, true);
     drawIcon(g, dice.get(), {getWidth() - 62, 3, 27, 26});
     drawIcon(g, settings.get(), {getWidth() - 19, 6, 19, 20});
 }
@@ -229,7 +328,7 @@ GroovePanel::GroovePanel()
     }
     const auto changeTiming = [this]
     {
-        if (mode == GrooveView::setup && onTiming)
+        if (showTiming && mode == GrooveView::normal && onTiming)
             onTiming(barCount, int(numerator.getValue()), 1 << int(denominatorPower.getValue()));
     };
     numerator.onValueChange = denominatorPower.onValueChange = changeTiming;
@@ -243,7 +342,7 @@ GroovePanel::GroovePanel()
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&bars),
             [safe = juce::Component::SafePointer<GroovePanel>(this), changeTiming](int choice)
             {
-                if (safe && choice && safe->mode == GrooveView::setup)
+                if (safe && choice && choice != safe->barCount && safe->showTiming && safe->mode == GrooveView::normal)
                 {
                     safe->barCount = choice;
                     changeTiming();
@@ -275,7 +374,7 @@ GroovePanel::GroovePanel()
     save.onClick = [this] { if (onSave) onSave(); };
     play.onClick = [this] { if (onPlay) onPlay(); };
     drag.drag = [this] { if (onDrag) onDrag(drag); };
-    display({}, {});
+    display({}, {}, (4 << 8) | 4);
 }
 
 void GroovePanel::DragButton::mouseDown(const juce::MouseEvent& e)
@@ -295,25 +394,24 @@ void GroovePanel::DragButton::mouseDrag(const juce::MouseEvent& e)
 }
 
 void GroovePanel::display(const GroovePattern& pattern,
-                          const std::vector<PercussionSampleLibrary::MappedSampleGroup>& groups)
+                          const std::vector<PercussionSampleLibrary::MappedSampleGroup>& groups,
+                          int projectMeter)
 {
     name.setEditable(pattern.name.isNotEmpty(), false);
     if (name.getText() != pattern.name) name.setText(pattern.name, juce::dontSendNotification);
-    preview = GroovePreview(pattern, groups);
-    if (mode == GrooveView::setup)
-    {
-        preview.beatsPerBar = juce::jlimit(1, 99, pattern.numerator) * 4.0 / pattern.denominator;
-        preview.length = pattern.setupBars() * preview.beatsPerBar;
-    }
+    const auto empty = GroovePattern::emptyForMeter(projectMeter);
+    const auto& displayed = pattern.isUnselected() ? empty : pattern;
+    preview = GroovePreview(displayed, groups);
+    const bool layoutChanged = showTiming != pattern.canConfigureTiming();
+    showTiming = pattern.canConfigureTiming();
     dirty = pattern.dirty;
-    barCount = pattern.setupBars();
-    numerator.setValue(pattern.numerator, juce::dontSendNotification);
-    denominatorPower.setValue(juce::findHighestSetBit(pattern.denominator), juce::dontSendNotification);
+    barCount = displayed.bars > 0 ? displayed.bars : juce::roundToInt(preview.length / preview.beatsPerBar);
+    numerator.setValue(displayed.numerator, juce::dontSendNotification);
+    denominatorPower.setValue(juce::findHighestSetBit(displayed.denominator), juce::dontSendNotification);
     topNumber.refreshDisplay();
     bottomNumber.refreshDisplay();
     updateControls();
-    drag.setEnabled(!preview.notes.empty());
-    play.setEnabled(onPlay && !preview.notes.empty());
+    if (layoutChanged) resized();
     repaint();
 }
 
@@ -341,18 +439,20 @@ void GroovePanel::setPosition(double fraction)
 
 void GroovePanel::updateControls()
 {
-    const bool normal = mode == GrooveView::normal;
     const bool running = mode == GrooveView::recording;
-    play.setVisible(normal && !playing);
-    pause.setVisible(normal && playing);
-    name.setVisible(normal);
-    drag.setVisible(normal);
-    save.setVisible(normal && dirty);
+    play.setVisible(!showTiming && !playing);
+    pause.setVisible(!showTiming && playing);
+    name.setVisible(!showTiming);
+    drag.setVisible(!showTiming);
+    save.setVisible(!running && dirty && !preview.notes.empty());
+    name.setEnabled(!running);
+    drag.setEnabled(!running && !preview.notes.empty());
+    play.setEnabled(!running && onPlay && !preview.notes.empty());
     create.setVisible(!running);
     revert.setVisible(running);
     for (juce::Component* field : std::array<juce::Component*, 3>{&bars, &topNumber, &bottomNumber})
     {
-        field->setVisible(!normal);
+        field->setVisible(showTiming);
         field->setEnabled(!running);
     }
 }
@@ -367,8 +467,10 @@ void GroovePanel::resized()
     card = area;
     area = area.reduced(juce::jmax(3, area.getWidth() / 32), juce::jmax(2, area.getHeight() / 12));
     auto top = area.removeFromTop(area.getHeight() / 2);
-    if (mode != GrooveView::normal)
+    const int iconWidth = juce::jmin(top.getHeight(), area.getWidth() / 7);
+    if (showTiming)
     {
+        save.setBounds(top.removeFromRight(iconWidth).reduced(4));
         bars.setBounds(top.getX(), top.getCentreY() - 11, 62, 23);
         meterBox = {bars.getRight() + 16, bars.getY(), 41, 22};
         topNumber.setBounds(meterBox.reduced(1).removeFromLeft(16));
@@ -376,7 +478,6 @@ void GroovePanel::resized()
         previewArea = area.reduced(3, area.getHeight() / 7);
         return;
     }
-    const int iconWidth = juce::jmin(top.getHeight(), area.getWidth() / 7);
     play.setBounds(top.removeFromLeft(iconWidth).reduced(2));
     pause.setBounds(play.getBounds());
     save.setBounds(top.removeFromRight(iconWidth).reduced(4));
@@ -389,16 +490,17 @@ void GroovePanel::paint(juce::Graphics& g)
 {
     g.setColour(juce::Colours::black);
     g.drawRect(card);
-    const auto* browseArrow = mode == GrooveView::normal ? chevron.get() : setupChevron.get();
+    const auto* browseArrow = showTiming ? setupChevron.get() : chevron.get();
     if (browseArrow)
         browseArrow->drawWithin(g, {float(browse.getRight() - 8), float(browse.getBounds().getCentreY() - 4), 5, 8},
                             juce::RectanglePlacement::centred, 1.0f);
     const bool running = mode == GrooveView::recording;
-    if (mode != GrooveView::normal)
+    if (showTiming)
     {
         g.setColour(running ? juce::Colour(0xff8e8b8b) : juce::Colours::black);
         g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-        g.drawText(juce::String(barCount) + " BARS", bars.getBounds(), juce::Justification::centredLeft);
+        g.drawText(juce::String(barCount) + (barCount == 1 ? " BAR" : " BARS"),
+                   bars.getBounds(), juce::Justification::centredLeft);
         {
             juce::Graphics::ScopedSaveState scoped(g);
             const juce::Rectangle<int> bounds(bars.getX() + 43, bars.getBounds().getCentreY() - 2, 7, 5);
@@ -410,6 +512,7 @@ void GroovePanel::paint(juce::Graphics& g)
         g.drawText("/", meterBox, juce::Justification::centred);
     }
     preview.draw(g, previewArea.toFloat(), running);
+    if (!running && playing) drawPlaybackPosition(g, previewArea.toFloat(), position);
     if (running && position >= 0 && cursor)
     {
         juce::Graphics::ScopedSaveState scoped(g);
@@ -505,6 +608,13 @@ void GrooveBrowser::filterRows()
     list.repaint();
 }
 
+void GrooveBrowser::setPosition(double fraction)
+{
+    if (position == fraction) return;
+    position = fraction;
+    list.repaint();
+}
+
 int GrooveBrowser::getNumRows() { return static_cast<int>(visible.size()); }
 
 void GrooveBrowser::paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected)
@@ -527,7 +637,10 @@ void GrooveBrowser::paintListBoxItem(int row, juce::Graphics& g, int width, int 
     g.drawFittedText(item.name, area.reduced(2, 0), juce::Justification::centredLeft, 1);
     if (item.bpm > 0.0)
         g.drawText(juce::String(juce::roundToInt(item.bpm)) + "bpm", tempo, juce::Justification::centredLeft);
-    item.preview.draw(g, previewBounds.reduced(4, height / 4).toFloat());
+    const auto bounds = previewBounds.reduced(4, height / 4).toFloat();
+    item.preview.draw(g, bounds);
+    if (playingId.isNotEmpty() && item.id == playingId)
+        drawPlaybackPosition(g, bounds, position);
 }
 
 void GrooveBrowser::listBoxItemClicked(int row, const juce::MouseEvent& event)

@@ -78,6 +78,10 @@ endif()
 set(SourceFiles
         Source/PluginEditor.cpp
         Source/PluginEditor.h
+        Source/UI/Editor/EditorGrooves.cpp
+        Source/UI/Editor/EditorPresets.cpp
+        Source/UI/Editor/EditorLivePlay.cpp
+        Source/UI/Editor/EditorNoiseImport.cpp
         Source/PluginProcessor.cpp
         Source/PluginProcessor.h
         Source/UI/BinaryImageLoader.h
@@ -95,6 +99,7 @@ set(SourceFiles
         Source/UI/AbletonMidiBridgeClient.cpp
         Source/UI/SampleGroupSelector.h
         Source/Midi/GrooveSession.cpp
+        Source/Parameters/PluginPresets.cpp
         Source/UI/GroovePanel.cpp
         Source/UI/SampleGroupSelector.cpp
         Source/Parameters/PluginParameters.h
@@ -186,7 +191,7 @@ juce_add_plugin(${PROJECT_NAME}
         NEEDS_MIDI_INPUT TRUE
         NEEDS_MIDI_OUTPUT TRUE
         IS_MIDI_EFFECT FALSE
-        EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+        EDITOR_WANTS_KEYBOARD_FOCUS TRUE
         JUCE_VST3_CAN_REPLACE_VST2 FALSE
         COPY_PLUGIN_AFTER_BUILD TRUE
         PLUGIN_MANUFACTURER_CODE Tap1
@@ -269,6 +274,7 @@ juce_add_binary_data(${PROJECT_NAME}Data
         ui/Woodpecker-Back-v3.png
         ui/Woodpecker-Hit-v3.png
         ui/grooves/presetNext.svg
+        ui/grooves/presetDivider.svg
         ui/grooves/presetPrev.svg
         ui/grooves/recordRing.svg
         ui/grooves/setupChevron.svg

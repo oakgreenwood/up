@@ -9,6 +9,9 @@ The plugin editor defaults to 100% (1320 × 670 logical pixels), with 18-pixel
 inner padding at that scale.
 The main editor background is `#CDD0C3`.
 
+`PluginEditor.cpp` assembles and positions the editor components. Look in
+`Source/UI/Editor/` for the editor's Groove, Live Play and noise-import handlers.
+
 ## Editor layout and zoom
 
 Right-click the editor background to choose 70%, 85%, 100%, 115%, or 130%.
@@ -31,46 +34,83 @@ use their own scaling.
 GROOVES fills the global page column between the left margin and the pad grid,
 using the pad-to-noise section gap. The four global knobs share the row below.
 GROOVES opens a searchable list in the pad grid’s bounds. The funnel reveals
-an inclusive BPM range and a BEAT selector containing the library’s time
-signatures. Name, BPM and BEAT filters apply together.
+an inclusive BPM range and a BEAT selector containing the active preset's time
+signatures. The browser lists patterns with at least one note from the active
+preset. Name, BPM and BEAT filters apply to those patterns.
 
 Press a row’s play icon to loop that pattern through the sampler at its stored
-tempo. Pause, close or Escape stops the audition. Clicking the rest of the row
+tempo. A gray playhead tracks the loop in the playing row or current pattern
+preview. Pause, close or Escape stops the audition. Clicking the rest of the row
 loads that pattern and returns to the pads. The current pattern also has a
 loop/pause control. Click its name to edit it in place. Press Enter to
-commit the name or Escape to cancel. The bookmark appears
-for a new, renamed or recorded draft and writes it to the shared library.
-NEW and selecting a row switch the working pattern. Save first to keep the
-previous draft in the library.
+commit the name or Escape to cancel. The bookmark appears for a draft with at
+least one note and unsaved changes. It saves the groove to the active preset's
+list and the shared library.
+GROOVES prompts before opening the browser when the working pattern has
+at least one note and unsaved changes. **Save** saves the groove to the library
+before browsing. **Discard** opens the browser and lets the user replace the
+draft by selecting a different groove. Closing the browser or auditioning a row
+keeps the draft. NEW uses the same prompt before replacing the current groove.
+Click the dimmed backdrop or press Escape to close the prompt and keep editing.
+A failed save keeps the working pattern active.
 
-REC opens recording setup for the current groove. NEW creates an empty numbered
-two-bar pattern using the project meter (4/4 when unavailable). Choose 2, 4 or 8
-bars. Click either meter number to type, drag it horizontally or vertically, or
-use arrow keys. The numerator accepts 1–99 and the denominator accepts 1, 2, 4,
-8, 16, 32 or 64. The active number has a gray highlight.
+NEW starts an empty numbered four-bar draft using the project meter (4/4
+when unavailable). The bookmark and the groove prompt’s **Save** button write a shared MIDI
+file. With no working pattern, including after Init, the card shows
+the same four-bar setup with the current project meter. Editing its timing starts
+a draft. The empty card shows bars and meter in place of the pattern name,
+play button and MIDI drag icon. Choose 2, 4 or 8 bars. Click either meter
+number to type, drag it horizontally or vertically, or use arrow keys. The
+numerator accepts 1–99 and the denominator accepts 1, 2, 4, 8, 16, 32 or 64.
+The active number has a gray highlight. The first recorded note brings back
+the usual controls, which become usable when recording stops. If REVERT empties
+a new pattern, its timing controls reappear.
 
 The header BPM follows project tempo by default. Click to type, drag horizontally
 or vertically, or use the arrow keys to set a fixed whole value from 20 to 999.
 Double-click to restore project sync. Editing BPM before the first groove is
 created starts a draft.
 
-START counts one bar in the selected meter at the groove's BPM, then plays and
+REC counts one bar in the selected meter at the groove's BPM, then plays and
 records the pattern in a loop. The Woodpecker shows Back at rest and briefly
 switches to Hit when a metronome click begins. The metronome clicks on each
 denominator beat, accenting the start of each bar. The filled recording circle
 pulses, the BPM and meter controls lock,
 and the preview shows the loop position and newly recorded hits in red.
-REVERT restores the last played pad to its state before its latest pass,
+The first recorded hit on a pad in each loop pass clears that pad’s notes
+from the hit onward, across all its pitch and SHAKE variations.
+Notes crossing the hit are shortened. REVERT restores the last played pad
+to its state before its latest pass,
 including its U, D and accent pitches. Press REVERT repeatedly to undo earlier
-pad passes until the notes match the pattern at START. STOP returns to the normal card
-for audition, save or MIDI drag. Opening GROOVES also stops a take.
-The preset selector, dice and settings icon are display-only.
+pad passes until the notes match the pattern at the start of the take. STOP ends the take and unlocks the card.
+Closing or hiding the editor stops the count-in, recording and pattern
+playback. Recorded notes stay in the working pattern. Opening GROOVES also
+stops a take. Space stops an active take or pattern
+preview when the host delivers the key to the plugin. Starting a take or
+preview gives the editor keyboard focus if needed. Space retains its normal
+behavior in text fields.
 
 The current groove and library previews draw SHAKE accents on the corresponding
 D lane for that pitch and MIDI channel. Audition, saved grooves and dragged MIDI
 use the original accent note.
 Drag the file icon to a DAW to export the current working notes as one MIDI
 clip, including the groove tempo, meter, channels and velocities.
+
+## Presets
+
+Click the preset name in the header to open **Save as…**, **Init preset**, and
+the saved preset list. The arrows cycle through saved presets in natural sort
+order. From Init, Next opens the first saved preset and Previous opens the last.
+Use the dropdown to select Init, which restores the startup settings, follows
+the host tempo, and clears the working groove and its list.
+
+Changing presets or choosing Init with unsaved edits opens a **Save** and **Discard**
+prompt over a dimmed backdrop. Click the backdrop or press Escape to keep editing
+the current preset. Save updates a named preset. Saving edits from Init opens
+the name dialog before switching. A failed save leaves the current preset active.
+Save as includes the working pattern in the new preset's groove list when it
+contains at least one note. Empty setup can still be recalled with the preset.
+A successful preset load leaves groove playback and recording stopped.
 
 ## Background Noise
 
@@ -184,8 +224,10 @@ edit fades and region-boundary crossfade.
 ### Touchpad Live Play
 
 LP on a non-directional pad opens the same `#D9D9D9` playing area used for
-cursor shake. It replaces the grid, section gap and noise panel. The area shows
-centred black (`#000000`) `HIT TOUCHPAD TO PLAY` and two bottom controls,
+cursor shake. It replaces the grid, section gap and noise panel. The groove
+panel stays visible and pattern playback can continue during Live Play.
+Opening the groove browser closes Live Play and uses the grid area. The
+Live Play surface shows centred black (`#000000`) `HIT TOUCHPAD TO PLAY` and two bottom controls,
 `TRACK MIDI` and `AUDIO TRIGGER`. The first click or tap-to-click in the area
 plays a hit. Use the close cross or click empty editor background to dismiss the
 area. Interacting with a control keeps Live Play open.

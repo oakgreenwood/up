@@ -1028,12 +1028,12 @@ See [direction note audit](realtime-audio-audit-direction-notes.md).
 
 ## Groove recording and audition
 
-START establishes beat zero one bar after the recording request reaches the
-audio callback. Count-in, playback, capture timestamps and the UI beat
+REC starts the take directly. Beat zero arrives one bar after the recording
+request reaches the audio callback. Count-in, playback, capture timestamps and the UI beat
 publication share a quarter-note clock driven by project BPM or the groove's
 fixed BPM when set. In project sync, the clock uses the host tempo each block.
 They continue independently of DAW transport starts, stops and seeks while
-the host processes audio. A fresh pattern uses project meter and two bars.
+the host processes audio. A fresh pattern uses project meter and four bars.
 
 The recording metronome starts with an accented click at the start of the
 count-in and every bar after that. Other denominator beats play regular clicks.
@@ -1045,15 +1045,19 @@ the same latency.
 
 Mapped incoming MIDI, local Live Play and pad auditions are captured only after
 the count-in. Replacement-picker and groove audition events bypass capture.
-Physical pitches punch independently on their first hit in a pass. Notes
-crossing the punch point are shortened, and recorded gates end at the loop
-boundary. REVERT groups U, D and accent pitches by instrument slot and restores
+The first hit on an instrument slot in each pass punches all its pitches,
+including U, D and SHAKE accent. Earlier notes remain, notes crossing the
+punch point are shortened, and recorded gates end at the loop boundary.
+Imported notes without pad metadata resolve to a slot through the MIDI map
+captured at REC. Playback suppresses the superseded notes as soon as the hit
+is queued. REVERT groups U, D and accent pitches by instrument slot and restores
 the part that existed before that instrument’s latest recorded pass. Earlier
 passes stay in the take’s undo history until reverted or recording ends.
 
 The processor timer drains the bounded capture ring, updates the working
-pattern and publishes sorted playback events, including while the editor is
-closed. Three exclusive slots transfer prepared timelines. The audio callback
+pattern and publishes sorted playback events. Closing or hiding the editor
+publishes a stop and finalizes the captured notes in the working pattern.
+Three exclusive slots transfer prepared timelines. The audio callback
 merges events with sampler input, suppresses superseded hits until their edits
 are published and adopts refreshes at a loop boundary or between held notes.
 The working groove uses the same tempo for audition and recording. Library row

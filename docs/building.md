@@ -13,6 +13,7 @@ Check current scripts and target settings before running commands.
   `ULICHPERC_BUILD_MIDI_COMPONENT` defaults ON; Windows configuration requires
   the compatible JUCE MIDI Services/CppWinRT SDK packages. Disable this option
   explicitly for plugin-only builds without those dependencies.
+- The plugin requests editor keyboard focus for the Space transport shortcut.
 - Formats: Windows `VST3`; macOS `VST3`, `AU`, `Standalone`;
   other platforms `VST3`, `Standalone`.
 - JUCE: CPM fetch at the tag pinned in `CMakeLists.txt`.

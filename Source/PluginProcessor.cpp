@@ -81,6 +81,9 @@ AudioPluginAudioProcessor::AudioPluginAudioProcessor()
     updateVoiceSharedState();
     for (const auto& parameter : PluginParameters::sampleSpecificParameters)
         parameters.addParameterListener(parameter.id, this);
+    initPresetState = createPluginState();
+    initPresetFingerprint = presetStateFingerprint(initPresetState.createCopy());
+    savedPresetFingerprint = initPresetFingerprint;
     startTimerHz(60);
     DBG("=== Constructor done ===");
 }
@@ -803,9 +806,13 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     {
         if (!groovePlayer.recordingEpoch() || buffer.getNumSamples() == 0) return;
         const int pitch = message.getNoteNumber();
-        const auto serial = grooves.capture(message, position, sampler.getMidiRoute(pitch).slot, groovePlayer);
-        if (serial && groovePlayer.punch(pitch, serial))
-            sampler.dispatchMidi(juce::MidiMessage::noteOff(15, pitch), NoteInput::padAudition);
+        const int slot = sampler.getMidiRoute(pitch).slot;
+        const auto serial = grooves.capture(message, position, slot, groovePlayer);
+        if (serial)
+            groovePlayer.punch(slot, serial, [this](int heldPitch)
+            {
+                sampler.dispatchMidi(juce::MidiMessage::noteOff(15, heldPitch), NoteInput::padAudition);
+            });
     };
     const bool shakeReset = shakeSequenceResetRequested.exchange(false, std::memory_order_acquire);
     if (tempo.transportStarted || takeStarted || shakeReset)
@@ -893,14 +900,16 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
     {
         const auto [generated, isAudition] = nextGeneratedEvent();
         const int groovePosition = groovePlayer.nextPosition();
-        if (groovePosition < buffer.getNumSamples() && (midi == midiEnd || groovePosition <= incomingPosition())
-            && (generated == nullptr || groovePosition <= generated->position))
+        const int incoming = midi != midiEnd ? incomingPosition() : buffer.getNumSamples();
+        const int nextInput = generated != nullptr ? juce::jmin(incoming, generated->position) : incoming;
+        if (groovePosition < buffer.getNumSamples()
+            && (groovePosition < nextInput || (groovePosition == nextInput && !groovePlayer.inputFirstOnTie(groovePosition))))
         {
             groovePlayer.dispatch([this](const juce::MidiMessage& event)
             { sampler.dispatchMidi(event, NoteInput::padAudition); }, stopGroove);
             return;
         }
-        if (generated != nullptr && (midi == midiEnd || generated->position <= incomingPosition()))
+        if (generated != nullptr && (midi == midiEnd || generated->position <= incoming))
         {
             if (isAudition)
             {
@@ -918,15 +927,15 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
             const auto& message = event.message;
             const bool mappedNote = message.isNoteOn() && sampler.getMidiRoute(message.getNoteNumber()).slot >= 0;
             midiNoteActivity.handleMidiMessage(message, mappedNote);
-            sampler.dispatchMidi(message, NoteInput::local);
             if (mappedNote || message.isNoteOff())
             {
                 shakeMidiTake.capture(message, event.position);
                 captureGroove(message, event.position);
             }
+            sampler.dispatchMidi(message, NoteInput::local);
             return;
         }
-        const int position = incomingPosition();
+        const int position = incoming;
         const auto metadata = *midi++;
         // Synthesiser ignores SysEx. Reject it before constructing an owning
         // MidiMessage, so long messages cannot allocate on the audio thread.
@@ -945,12 +954,12 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& processBu
             if (mappedNote && route.sourceRoot != spectrumNote)
                 shakeMidi.resetForPlayback();
             midiNoteActivity.handleMidiMessage(message, mappedNote);
-            sampler.dispatchMidi(message, NoteInput::midi);
             if (mappedNote || message.isNoteOff() || message.isAllNotesOff() || message.isAllSoundOff())
             {
                 shakeMidiTake.capture(message, position);
                 captureGroove(message, position);
             }
+            sampler.dispatchMidi(message, NoteInput::midi);
         }
     };
 
@@ -1141,7 +1150,8 @@ void AudioPluginAudioProcessor::restoreSampleAssignments(const juce::ValueTree& 
         applySampleAssignments({});
 }
 
-void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
+juce::ValueTree AudioPluginAudioProcessor::createPluginState(bool includeWorkingGrooveInList,
+                                                            const juce::ValueTree* restoredImports)
 {
     storeSampleSpecificCache();
     auto state = parameters.copyState();
@@ -1155,7 +1165,10 @@ void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         sourceIndex >= BackgroundNoisePlayer::importedSourceIndex(), nullptr);
     state.setProperty(noiseImportedIndexProperty,
         sourceIndex - BackgroundNoisePlayer::importedSourceIndex(), nullptr);
-    backgroundNoise.writeImportedState(state);
+    if (restoredImports == nullptr)
+        backgroundNoise.writeImportedState(state);
+    else if (restoredImports->isValid())
+        state.appendChild(restoredImports->createCopy(), nullptr);
     state.setProperty(noiseSourceNameProperty,
                       noiseNames[sourceIndex], nullptr);
     const auto triggerState = state.getChildWithProperty("id", PluginParameters::noiseTriggerId);
@@ -1177,156 +1190,180 @@ void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 
     sampleSpecificParameters.writeToPluginState(state);
     writeSampleAssignments(state);
-    grooves.writeState(state);
+    grooves.writeState(state, includeWorkingGrooveInList);
+    return state;
+}
 
+void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
+{
+    const std::lock_guard lock(stateMutex);
+    auto state = createPluginState();
+    state.setProperty("presetName", presetName, nullptr);
+    state.setProperty("presetFileRevision", presetFileRevision, nullptr);
+    state.setProperty("savedPresetFingerprint", juce::String::toHexString(savedPresetFingerprint), nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
 }
 
 void AudioPluginAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary(data, sizeInBytes))
+    const auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr || !xml->hasTagName(PluginParameters::stateType))
+        return;
+
+    const std::lock_guard lock(stateMutex);
+    auto state = juce::ValueTree::fromXml(*xml);
+    presetName = state.getProperty("presetName").toString();
+    presetFileRevision = state.getProperty("presetFileRevision").toString();
+    savedPresetFingerprint = state.hasProperty("savedPresetFingerprint")
+        ? static_cast<uint64_t>(state.getProperty("savedPresetFingerprint").toString().getHexValue64())
+        : initPresetFingerprint;
+    state.removeProperty("presetName", nullptr);
+    state.removeProperty("presetFileRevision", nullptr);
+    state.removeProperty("savedPresetFingerprint", nullptr);
+    restorePluginState(std::move(state));
+    presetRevision.fetch_add(1, std::memory_order_release);
+}
+
+void AudioPluginAudioProcessor::restorePluginState(juce::ValueTree restoredState)
+{
+    if (!restoredState.getChildWithProperty("id", PluginParameters::abletonLinkId).isValid())
     {
-        if (xml->hasTagName(parameters.state.getType()))
+        juce::ValueTree linkState("PARAM");
+        linkState.setProperty("id", PluginParameters::abletonLinkId, nullptr);
+        linkState.setProperty("value", 0, nullptr);
+        restoredState.appendChild(linkState, nullptr);
+    }
+    // APVTS retains the current value for absent parameters. Old
+    // projects must instead restore the new global effect as bypassed.
+    if (!restoredState.getChildWithProperty("id", PluginParameters::ottAmountId).isValid())
+    {
+        juce::ValueTree ottState("PARAM");
+        ottState.setProperty("id", PluginParameters::ottAmountId, nullptr);
+        ottState.setProperty("value", PluginParameters::ottAmountDefault, nullptr);
+        restoredState.appendChild(ottState, nullptr);
+    }
+    if (!restoredState.getChildWithProperty("id", PluginParameters::transientFadeMsId).isValid())
+    {
+        juce::ValueTree fadeState("PARAM");
+        fadeState.setProperty("id", PluginParameters::transientFadeMsId, nullptr);
+        fadeState.setProperty("value", PluginParameters::transientFadeMsDefault, nullptr);
+        restoredState.appendChild(fadeState, nullptr);
+    }
+    // Old projects must load silent even into a previously used instance.
+    const std::pair<const char*, float> noiseDefaults[] {
+        { PluginParameters::noiseSourceId, 0.0f },
+        { PluginParameters::noiseGainDbId, PluginParameters::noiseGainDbSilence },
+        { PluginParameters::noiseModulationId, 0.0f },
+        { PluginParameters::noiseTriggerId, 0.0f },
+        { PluginParameters::noiseAttackMsId, PluginParameters::noiseAttackMsDefault },
+        { PluginParameters::noiseReleaseMsId, PluginParameters::noiseReleaseMsDefault },
+        { PluginParameters::noiseStartId, 0.0f },
+        { PluginParameters::noiseEndId, 1.0f },
+        { PluginParameters::noiseRiseDbId, PluginParameters::noiseRiseDbDefault }
+    };
+    for (const auto& [id, defaultValue] : noiseDefaults)
+    {
+        if (!restoredState.getChildWithProperty("id", id).isValid())
         {
-            auto restoredState = juce::ValueTree::fromXml(*xml);
-            if (!restoredState.getChildWithProperty("id", PluginParameters::abletonLinkId).isValid())
-            {
-                juce::ValueTree linkState("PARAM");
-                linkState.setProperty("id", PluginParameters::abletonLinkId, nullptr);
-                linkState.setProperty("value", 0, nullptr);
-                restoredState.appendChild(linkState, nullptr);
-            }
-            // APVTS retains the current value for absent parameters. Old
-            // projects must instead restore the new global effect as bypassed.
-            if (!restoredState.getChildWithProperty("id", PluginParameters::ottAmountId).isValid())
-            {
-                juce::ValueTree ottState("PARAM");
-                ottState.setProperty("id", PluginParameters::ottAmountId, nullptr);
-                ottState.setProperty("value", PluginParameters::ottAmountDefault, nullptr);
-                restoredState.appendChild(ottState, nullptr);
-            }
-            if (!restoredState.getChildWithProperty("id", PluginParameters::transientFadeMsId).isValid())
-            {
-                juce::ValueTree fadeState("PARAM");
-                fadeState.setProperty("id", PluginParameters::transientFadeMsId, nullptr);
-                fadeState.setProperty("value", PluginParameters::transientFadeMsDefault, nullptr);
-                restoredState.appendChild(fadeState, nullptr);
-            }
-            // Old projects must load silent even into a previously used instance.
-            const std::pair<const char*, float> noiseDefaults[] {
-                { PluginParameters::noiseSourceId, 0.0f },
-                { PluginParameters::noiseGainDbId, PluginParameters::noiseGainDbSilence },
-                { PluginParameters::noiseModulationId, 0.0f },
-                { PluginParameters::noiseTriggerId, 0.0f },
-                { PluginParameters::noiseAttackMsId, PluginParameters::noiseAttackMsDefault },
-                { PluginParameters::noiseReleaseMsId, PluginParameters::noiseReleaseMsDefault },
-                { PluginParameters::noiseStartId, 0.0f },
-                { PluginParameters::noiseEndId, 1.0f },
-                { PluginParameters::noiseRiseDbId, PluginParameters::noiseRiseDbDefault }
-            };
-            for (const auto& [id, defaultValue] : noiseDefaults)
-            {
-                if (!restoredState.getChildWithProperty("id", id).isValid())
-                {
-                    juce::ValueTree noiseState("PARAM");
-                    noiseState.setProperty("id", id, nullptr);
-                    noiseState.setProperty("value", defaultValue, nullptr);
-                    restoredState.appendChild(noiseState, nullptr);
-                }
-            }
-            // Preserve source identity when files added in a later build reorder choices.
-            if (restoredState.hasProperty(noiseSourceNameProperty))
-            {
-                const int noiseIndex = static_cast<bool>(restoredState.getProperty(noiseUsesImportedProperty, false))
-                    ? BackgroundNoisePlayer::importedSourceIndex() + juce::jlimit(0,
-                        BackgroundNoisePlayer::maximumCustomSources - 1,
-                        static_cast<int>(restoredState.getProperty(noiseImportedIndexProperty, 0)))
-                    : BackgroundNoisePlayer::getSourceNames().indexOf(
-                        restoredState.getProperty(noiseSourceNameProperty).toString());
-                auto sourceState = restoredState.getChildWithProperty("id", PluginParameters::noiseSourceId);
-                sourceState.setProperty("value", juce::jmax(0, noiseIndex), nullptr);
-                if (noiseIndex < 0)
-                {
-                    auto gainState = restoredState.getChildWithProperty("id", PluginParameters::noiseGainDbId);
-                    gainState.setProperty("value", PluginParameters::noiseGainDbSilence, nullptr);
-                }
-            }
-            if (restoredState.hasProperty(noiseTriggerNoteProperty))
-            {
-                const int note = static_cast<int>(restoredState.getProperty(noiseTriggerNoteProperty, -1));
-                const int index = findSampleGroupIndexForKey(noiseTriggerGroups, note,
-                    static_cast<int>(restoredState.getProperty(noiseTriggerPitchProperty, -1)));
-                auto triggerState = restoredState.getChildWithProperty("id", PluginParameters::noiseTriggerId);
-                triggerState.setProperty("value", index + 1, nullptr);
-                if (note >= 0 && index < 0)
-                {
-                    auto depthState = restoredState.getChildWithProperty("id", PluginParameters::noiseModulationId);
-                    depthState.setProperty("value", 0.0f, nullptr);
-                }
-            }
-            auto groove = restoredState.getChildWithName("Groove");
-            grooves.restore(groove, groovePlayer);
-            if (groove.isValid()) restoredState.removeChild(groove, nullptr);
-            backgroundNoise.restoreImportedState(restoredState);
-            // The noise loader owns this large payload, not APVTS's live tree.
-            restoredState.removeChild(restoredState.getChildWithName("ImportedNoise"), nullptr);
-            restoredState.removeProperty("shakeAccentThreshold", nullptr);
-            restoredState.removeProperty("shakeAccentThresholdPercent", nullptr);
-            restoredState.removeProperty("shakeAccentThresholdPoints", nullptr);
-            restoredState.removeProperty("shakeFirstHitTravelPx", nullptr);
-            restoredState.removeProperty("shakeFallbackMs", nullptr);
-            restoredState.removeProperty("shakeFallbackEnabled", nullptr);
-            restoredState.removeProperty("shakeVelocityLinkEnabled", nullptr);
-            restoredState.removeProperty("shakeAccentIntervalMs", nullptr);
-            restoredState.removeProperty("shakeAccentsEnabled", nullptr);
-            restoredState.removeProperty("shakeSpeedWindowMs", nullptr);
-            restoredState.removeProperty("shakeVelocityRange", nullptr);
-            restoredState.removeProperty("shakeWindowSensitivityPercent", nullptr);
-            restoredState.removeProperty("shakeSensitivityPercent", nullptr);
-            restoredState.removeProperty("shakePathLengthPercent", nullptr);
-            restoredState.removeProperty("shakeDelayMs", nullptr);
-            restoredState.removeProperty("shakeTimeMode", nullptr);
-            restoredState.removeProperty("shakeStrokeTimeMs", nullptr);
-            restoredState.removeProperty("shakeVelocityWindowMs", nullptr);
-            restoredState.removeProperty("upFadeMs", nullptr);
-            restoredState.removeProperty("downFadeMs", nullptr);
-            if (!restoredState.hasProperty(looseTailPercentProperty) && restoredState.hasProperty("loosePercent"))
-            {
-                const int oldPercent = juce::jlimit(100, 230, static_cast<int>(restoredState.getProperty("loosePercent")));
-                restoredState.setProperty(looseTailPercentProperty, juce::roundToInt((oldPercent - 100) * 100.0 / 130.0), nullptr);
-            }
-            restoredState.removeProperty("loosePercent", nullptr);
-            restoreSampleAssignments(restoredState);
-            restoredState.removeChild(restoredState.getChildWithName(sampleAssignmentsType), nullptr);
-            parameters.replaceState(restoredState);
-            // Older numbered virtual routes all map to the single input.
-            virtualMidiInput.store(juce::jlimit(0, 1,
-                static_cast<int>(restoredState.getProperty("virtualMidiInput", 0))), std::memory_order_relaxed);
-            sampler.setLoosePercent(static_cast<int>(
-                restoredState.getProperty(looseTailPercentProperty, PercussionSynthesiser::defaultLoosePercent)));
-
-            int restoredSelectedIndex = findSampleGroupIndexForKey(
-                sampleGroups,
-                static_cast<int>(restoredState.getProperty(selectedSampleGroupNoteIndexProperty, -1)),
-                static_cast<int>(restoredState.getProperty(selectedSampleGroupPitchIndexProperty, -1)));
-
-            if (restoredSelectedIndex < 0)
-                restoredSelectedIndex = static_cast<int>(restoredState.getProperty(
-                    selectedSampleGroupIndexProperty,
-                    getSelectedSampleGroupIndex()));
-
-            selectedSampleGroupIndex.store(restoredSelectedIndex, std::memory_order_relaxed);
-            clampSelectedSampleGroupIndex();
-
-            sampleSpecificParameters.restoreFromPluginState(restoredState);
-            rebuildSampleSpecificCache();
-            synchroniseSelectedSampleParameters();
-
-            if (warpCachePrewarmer != nullptr)
-                warpCachePrewarmer->requestStartupPreparation();
+            juce::ValueTree noiseState("PARAM");
+            noiseState.setProperty("id", id, nullptr);
+            noiseState.setProperty("value", defaultValue, nullptr);
+            restoredState.appendChild(noiseState, nullptr);
         }
     }
+    // Preserve source identity when files added in a later build reorder choices.
+    if (restoredState.hasProperty(noiseSourceNameProperty))
+    {
+        const int noiseIndex = static_cast<bool>(restoredState.getProperty(noiseUsesImportedProperty, false))
+            ? BackgroundNoisePlayer::importedSourceIndex() + juce::jlimit(0,
+                BackgroundNoisePlayer::maximumCustomSources - 1,
+                static_cast<int>(restoredState.getProperty(noiseImportedIndexProperty, 0)))
+            : BackgroundNoisePlayer::getSourceNames().indexOf(
+                restoredState.getProperty(noiseSourceNameProperty).toString());
+        auto sourceState = restoredState.getChildWithProperty("id", PluginParameters::noiseSourceId);
+        sourceState.setProperty("value", juce::jmax(0, noiseIndex), nullptr);
+        if (noiseIndex < 0)
+        {
+            auto gainState = restoredState.getChildWithProperty("id", PluginParameters::noiseGainDbId);
+            gainState.setProperty("value", PluginParameters::noiseGainDbSilence, nullptr);
+        }
+    }
+    if (restoredState.hasProperty(noiseTriggerNoteProperty))
+    {
+        const int note = static_cast<int>(restoredState.getProperty(noiseTriggerNoteProperty, -1));
+        const int index = findSampleGroupIndexForKey(noiseTriggerGroups, note,
+            static_cast<int>(restoredState.getProperty(noiseTriggerPitchProperty, -1)));
+        auto triggerState = restoredState.getChildWithProperty("id", PluginParameters::noiseTriggerId);
+        triggerState.setProperty("value", index + 1, nullptr);
+        if (note >= 0 && index < 0)
+        {
+            auto depthState = restoredState.getChildWithProperty("id", PluginParameters::noiseModulationId);
+            depthState.setProperty("value", 0.0f, nullptr);
+        }
+    }
+    auto groove = restoredState.getChildWithName("Groove");
+    auto grooveList = restoredState.getChildWithName("GrooveList");
+    grooves.restore(groove, grooveList, groovePlayer);
+    restoredState.removeChild(groove, nullptr);
+    restoredState.removeChild(grooveList, nullptr);
+    backgroundNoise.restoreImportedState(restoredState);
+    // The noise loader owns this large payload, not APVTS's live tree.
+    restoredState.removeChild(restoredState.getChildWithName("ImportedNoise"), nullptr);
+    restoredState.removeProperty("shakeAccentThreshold", nullptr);
+    restoredState.removeProperty("shakeAccentThresholdPercent", nullptr);
+    restoredState.removeProperty("shakeAccentThresholdPoints", nullptr);
+    restoredState.removeProperty("shakeFirstHitTravelPx", nullptr);
+    restoredState.removeProperty("shakeFallbackMs", nullptr);
+    restoredState.removeProperty("shakeFallbackEnabled", nullptr);
+    restoredState.removeProperty("shakeVelocityLinkEnabled", nullptr);
+    restoredState.removeProperty("shakeAccentIntervalMs", nullptr);
+    restoredState.removeProperty("shakeAccentsEnabled", nullptr);
+    restoredState.removeProperty("shakeSpeedWindowMs", nullptr);
+    restoredState.removeProperty("shakeVelocityRange", nullptr);
+    restoredState.removeProperty("shakeWindowSensitivityPercent", nullptr);
+    restoredState.removeProperty("shakeSensitivityPercent", nullptr);
+    restoredState.removeProperty("shakePathLengthPercent", nullptr);
+    restoredState.removeProperty("shakeDelayMs", nullptr);
+    restoredState.removeProperty("shakeTimeMode", nullptr);
+    restoredState.removeProperty("shakeStrokeTimeMs", nullptr);
+    restoredState.removeProperty("shakeVelocityWindowMs", nullptr);
+    restoredState.removeProperty("upFadeMs", nullptr);
+    restoredState.removeProperty("downFadeMs", nullptr);
+    if (!restoredState.hasProperty(looseTailPercentProperty) && restoredState.hasProperty("loosePercent"))
+    {
+        const int oldPercent = juce::jlimit(100, 230, static_cast<int>(restoredState.getProperty("loosePercent")));
+        restoredState.setProperty(looseTailPercentProperty, juce::roundToInt((oldPercent - 100) * 100.0 / 130.0), nullptr);
+    }
+    restoredState.removeProperty("loosePercent", nullptr);
+    restoreSampleAssignments(restoredState);
+    restoredState.removeChild(restoredState.getChildWithName(sampleAssignmentsType), nullptr);
+    parameters.replaceState(restoredState);
+    // Older numbered virtual routes all map to the single input.
+    virtualMidiInput.store(juce::jlimit(0, 1,
+        static_cast<int>(restoredState.getProperty("virtualMidiInput", 0))), std::memory_order_relaxed);
+    sampler.setLoosePercent(static_cast<int>(
+        restoredState.getProperty(looseTailPercentProperty, PercussionSynthesiser::defaultLoosePercent)));
+
+    int restoredSelectedIndex = findSampleGroupIndexForKey(
+        sampleGroups,
+        static_cast<int>(restoredState.getProperty(selectedSampleGroupNoteIndexProperty, -1)),
+        static_cast<int>(restoredState.getProperty(selectedSampleGroupPitchIndexProperty, -1)));
+
+    if (restoredSelectedIndex < 0)
+        restoredSelectedIndex = static_cast<int>(restoredState.getProperty(
+            selectedSampleGroupIndexProperty,
+            getSelectedSampleGroupIndex()));
+
+    selectedSampleGroupIndex.store(restoredSelectedIndex, std::memory_order_relaxed);
+    clampSelectedSampleGroupIndex();
+
+    sampleSpecificParameters.restoreFromPluginState(restoredState);
+    rebuildSampleSpecificCache();
+    synchroniseSelectedSampleParameters();
+
+    if (warpCachePrewarmer != nullptr)
+        warpCachePrewarmer->requestStartupPreparation();
 }
 
 //==============================================================================
